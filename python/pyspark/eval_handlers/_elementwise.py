@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from pyspark.errors import PySparkRuntimeError, PySparkTypeError, PySparkValueError
 from pyspark.eval_handlers._base import BatchEvalTypeHandler
-from pyspark.eval_handlers.utils import wrap_kwargs_support
+from pyspark.eval_handlers.utils import concurrent_map, wrap_kwargs_support
 from pyspark.eval_handlers.verification import (
     verify_iterator_exhausted,
     verify_pandas_result,
@@ -241,13 +241,13 @@ class ArrowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
     def run(self, split_index: int, data: Iterator[pa.RecordBatch]) -> Iterator[pa.RecordBatch]:
         import pyarrow as pa
 
-        def _evaluate_elementwise_udf(udf_func: Any, rows: Iterator[tuple]) -> list[Any]:
+        def _evaluate_elementwise_udf(udf_func: Any, columns: list[list[Any]]) -> list[Any]:
             if self._runner_conf.arrow_concurrency_level <= 0:
-                return [udf_func(*row) for row in rows]
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=self._runner_conf.arrow_concurrency_level) as pool:
-                return list(pool.map(lambda row: udf_func(*row), rows))
+                # Stream the argument tuples rather than materializing a batch-sized list.
+                return [udf_func(*row) for row in zip(*columns)]
+            return concurrent_map(
+                udf_func, *columns, max_workers=self._runner_conf.arrow_concurrency_level
+            )
 
         for input_batch in data:
             # Each UDF is re-nested by *its own* first argument's shape. ExtractPythonUDFs can
@@ -276,9 +276,7 @@ class ArrowElementwiseUDFHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                     columns.append(values)
 
                 total_elements = flat_batch.num_rows
-                # Stream the argument tuples rather than materializing a batch-sized list.
-                rows = zip(*columns)
-                results = _evaluate_elementwise_udf(wrapped_func, rows)
+                results = _evaluate_elementwise_udf(wrapped_func, columns)
                 verify_result_row_count(len(results), total_elements)
 
                 # Convert results and re-nest to array<R> using that UDF's offsets.

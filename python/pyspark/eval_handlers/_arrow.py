@@ -41,6 +41,7 @@ from pyspark.eval_handlers._base import (
 )
 from pyspark.eval_handlers.utils import (
     WindowAggResults,
+    concurrent_map,
     extract_key_value_indexes,
     hashable_grouping_key,
     wrap_kwargs_support,
@@ -892,12 +893,12 @@ class ArrowBatchedUDFArrowHandler(BatchEvalTypeHandler["pa.RecordBatch"]):
                 if len(args) == 1:
                     return [udf_func(v) for v in args[0]]
                 return [udf_func(*row) for row in zip(*args)]
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=runner_conf.arrow_concurrency_level) as pool:
-                if not args:
-                    return list(pool.map(lambda _: udf_func(), range(num_rows)))
-                return list(pool.map(udf_func, *args))
+            max_workers = runner_conf.arrow_concurrency_level
+            if not args:
+                return concurrent_map(
+                    lambda _: udf_func(), range(num_rows), max_workers=max_workers
+                )
+            return concurrent_map(udf_func, *args, max_workers=max_workers)
 
         # Keep phase totals and the batch count local, then publish them once per task.
         input_duration_ns = 0

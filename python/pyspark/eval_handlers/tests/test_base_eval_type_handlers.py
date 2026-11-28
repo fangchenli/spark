@@ -22,10 +22,13 @@ Handler-flavor tests live alongside their module, e.g. the Arrow handlers in
 """
 
 import os
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 from pyspark.errors import PySparkRuntimeError
+from pyspark.eval_handlers import utils as eval_handlers_utils
 from pyspark.eval_handlers._base import (
     BatchEvalTypeHandler,
     CoGroupedEvalTypeHandler,
@@ -35,6 +38,7 @@ from pyspark.eval_handlers._base import (
     get_eval_type_handler,
 )
 from pyspark.eval_handlers._typing import UDF
+from pyspark.eval_handlers.utils import concurrent_map
 from pyspark.sql.pandas.serializers import (
     ArrowStreamCoGroupSerializer,
     ArrowStreamGroupSerializer,
@@ -517,6 +521,118 @@ class HandlerUDFsTests(PySparkBaseTestCase):
             for handler_cls in variants.values():
                 with self.subTest(handler=handler_cls.__name__):
                     self.assertEqual(handler_cls._multi_udf, handler_cls.eval_type in multi)
+
+
+class ConcurrentMapTests(unittest.TestCase):
+    def test_matches_map(self):
+        def add(*xs):
+            return sum(xs)
+
+        for columns in ([[]], [list(range(10))], [list(range(10)), [1] * 10, [2] * 10]):
+            with self.subTest(columns=columns):
+                expected = list(map(add, *columns))
+                self.assertEqual(concurrent_map(add, *columns, max_workers=4), expected)
+                # Iterators, such as a zip of the columns, are consumed once.
+                iterators = [iter(column) for column in columns]
+                self.assertEqual(concurrent_map(add, *iterators, max_workers=4), expected)
+
+    def test_keeps_input_order(self):
+        # Earlier items finish last.
+        def slow_first(x):
+            time.sleep((20 - x) / 2000)
+            return x
+
+        self.assertEqual(concurrent_map(slow_first, range(20), max_workers=4), list(range(20)))
+
+    def test_runs_max_workers_calls_at_once(self):
+        # Each call waits until all four calls are running.
+        barrier = threading.Barrier(4, timeout=10)
+        indexes = concurrent_map(lambda _: barrier.wait(), range(4), max_workers=4)
+        self.assertEqual(sorted(indexes), [0, 1, 2, 3])
+
+    def test_reuses_threads(self):
+        def thread_of(_):
+            time.sleep(0.001)
+            return threading.get_ident()
+
+        first = set(concurrent_map(thread_of, range(20), max_workers=3))
+        pool = eval_handlers_utils._concurrent_map_pool
+        second = set(concurrent_map(thread_of, range(20), max_workers=3))
+        self.assertIs(eval_handlers_utils._concurrent_map_pool, pool)
+        self.assertLessEqual(len(first | second), 3)
+        self.assertNotIn(threading.get_ident(), first | second)
+
+        # A different concurrency level replaces the pool.
+        resized = set(concurrent_map(thread_of, range(40), max_workers=5))
+        self.assertIsNot(eval_handlers_utils._concurrent_map_pool, pool)
+        self.assertLessEqual(len(resized), 5)
+
+    def test_raises_earliest_failure_and_stops(self):
+        started = []
+
+        def fail_on_odd(x):
+            started.append(x)
+            if x % 2:
+                time.sleep(max(0, 10 - x) / 1000)
+                raise ValueError(x)
+            return x
+
+        with self.assertRaises(ValueError) as ctx:
+            concurrent_map(fail_on_odd, range(1000), max_workers=4)
+        self.assertEqual(ctx.exception.args, (1,))
+        self.assertLess(len(started), 1000)
+
+    def test_propagates_stop_iteration(self):
+        def stop(_):
+            raise StopIteration()
+
+        with self.assertRaises(StopIteration):
+            concurrent_map(stop, range(10), max_workers=2)
+
+    def test_input_failure_waits_for_running_calls(self):
+        running = []
+
+        def items():
+            yield from range(3)
+            raise KeyError("input")
+
+        # Once all three items run, the thread with item 0, the first submitted, hits the input
+        # failure while the other two are still running items 1 and 2.
+        all_running = threading.Barrier(3, timeout=10)
+
+        def slow_after_first(x):
+            running.append(x)
+            all_running.wait()
+            time.sleep(0.05 if x else 0)
+            running.remove(x)
+            return x
+
+        with self.assertRaises(KeyError):
+            concurrent_map(slow_after_first, items(), max_workers=3)
+        self.assertEqual(running, [])
+
+    def test_uses_at_most_one_thread_per_item(self):
+        self.assertEqual(concurrent_map(lambda x: x, [], max_workers=7), [])
+        self.assertEqual(concurrent_map(lambda x: x, range(2), max_workers=7), [0, 1])
+        self.assertLessEqual(len(eval_handlers_utils._concurrent_map_pool._threads), 2)
+
+    def test_callers_with_different_sizes(self):
+        # Each size replaces the other's pool; neither may submit to a pool after its shutdown.
+        errors = []
+
+        def call(max_workers):
+            try:
+                for _ in range(200):
+                    concurrent_map(lambda x: x, range(4), max_workers=max_workers)
+            except BaseException as e:
+                errors.append(e)
+
+        threads = [threading.Thread(target=call, args=(n,)) for n in (2, 3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
 
 
 if __name__ == "__main__":

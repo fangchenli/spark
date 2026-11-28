@@ -40,7 +40,11 @@ from pyspark.eval_handlers._base import (
     CoGroupedEvalTypeHandler,
     GroupedEvalTypeHandler,
 )
-from pyspark.eval_handlers.utils import extract_key_value_indexes, wrap_kwargs_support
+from pyspark.eval_handlers.utils import (
+    concurrent_map,
+    extract_key_value_indexes,
+    wrap_kwargs_support,
+)
 from pyspark.eval_handlers.verification import (
     verify_iter_result_row_count,
     verify_iterator_exhausted,
@@ -846,10 +850,9 @@ class ArrowBatchedUDFLegacyPandasHandler(BatchEvalTypeHandler["pa.RecordBatch"])
         def _evaluate_batch_udf_legacy(udf_func: Any, rows: list[tuple]) -> list[Any]:
             if runner_conf.arrow_concurrency_level <= 0:
                 return [udf_func(*row) for row in rows]
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=runner_conf.arrow_concurrency_level) as pool:
-                return list(pool.map(lambda row: udf_func(*row), rows))
+            return concurrent_map(
+                lambda row: udf_func(*row), rows, max_workers=runner_conf.arrow_concurrency_level
+            )
 
         for input_batch in data:
             # --- Input: Arrow -> pandas columns ---

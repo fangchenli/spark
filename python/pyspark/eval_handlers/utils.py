@@ -23,8 +23,12 @@ and the handlers, on the driver and the executor alike.
 
 import datetime
 import decimal
+import os
 import sys
-from typing import TYPE_CHECKING, Any, Callable
+import threading
+from collections.abc import Iterable, Sized
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -121,6 +125,105 @@ def wrap_kwargs_support(
         return func, args_offsets + [kwargs_offsets[key] for key in keys]
     else:
         return f, args_offsets
+
+
+# The thread pool behind ``concurrent_map``, kept for the life of the process so that a task does
+# not start new threads for every batch, and a reused worker not for every task.
+_concurrent_map_pool: Optional[ThreadPoolExecutor] = None
+_concurrent_map_pool_size = 0
+_concurrent_map_pool_lock = threading.Lock()
+
+
+def _reset_concurrent_map_pool() -> None:
+    # A forked child has the parent's pool object but not its threads.
+    global _concurrent_map_pool, _concurrent_map_pool_size, _concurrent_map_pool_lock
+    _concurrent_map_pool = None
+    _concurrent_map_pool_size = 0
+    _concurrent_map_pool_lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_concurrent_map_pool)
+
+
+def _submit_to_concurrent_map_pool(
+    fn: Callable[[], Any], count: int, max_workers: int
+) -> list["Future[Any]"]:
+    global _concurrent_map_pool, _concurrent_map_pool_size
+    # Submit under the lock, so that a caller with another size cannot shut the pool down first.
+    with _concurrent_map_pool_lock:
+        # A reused worker can run tasks from sessions with different concurrency levels.
+        if _concurrent_map_pool is None or _concurrent_map_pool_size != max_workers:
+            if _concurrent_map_pool is not None:
+                _concurrent_map_pool.shutdown(wait=False)
+            _concurrent_map_pool = ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="pyspark-udf"
+            )
+            _concurrent_map_pool_size = max_workers
+        return [_concurrent_map_pool.submit(fn) for _ in range(count)]
+
+
+def concurrent_map(func: Callable[..., Any], *iterables: Iterable[Any], max_workers: int) -> list:
+    """
+    Return ``list(map(func, *iterables))``, calling ``func`` from ``max_workers`` threads.
+
+    Items are handed out one at a time, in order, as threads become free, as with
+    ``ThreadPoolExecutor.map``, so a slow call holds up only its own thread. Rather than
+    submitting a task per item, each thread takes the next item from the shared input itself,
+    which costs far less per item, and the threads are kept across calls. When the inputs have a
+    length, no more threads are used than there are items.
+
+    When ``func`` or an input raises, the threads start no further items, and once the calls
+    already running return, the exception of the earliest failed item is raised. Not reentrant:
+    ``func`` must not call ``concurrent_map``, as it could wait for a thread that is waiting for it.
+    """
+    num_threads = max_workers
+    sizes = [len(it) for it in iterables if isinstance(it, Sized)]
+    if len(sizes) == len(iterables):
+        num_threads = min([max_workers] + sizes)
+        if num_threads == 0:
+            return []
+    star = len(iterables) != 1
+    items = iter(zip(*iterables) if star else iterables[0])
+    next_index = 0
+    lock = threading.Lock()
+    failures: list[tuple[int, BaseException]] = []
+
+    def work() -> list[tuple[int, Any]]:
+        nonlocal next_index
+        done: list[tuple[int, Any]] = []
+        while True:
+            with lock:
+                if failures:
+                    return done
+                index = next_index
+                try:
+                    value: Any = next(items, _NO_ITEM)
+                except BaseException as e:
+                    failures.append((index, e))
+                    return done
+                if value is _NO_ITEM:
+                    return done
+                next_index += 1
+            try:
+                done.append((index, func(*value) if star else func(value)))
+            except BaseException as e:
+                with lock:
+                    failures.append((index, e))
+                return done
+
+    futures = _submit_to_concurrent_map_pool(work, num_threads, max_workers)
+    done_by_thread = [f.result() for f in futures]
+    if failures:
+        raise min(failures, key=lambda failure: failure[0])[1]
+    results = [None] * sum(len(done) for done in done_by_thread)
+    for done in done_by_thread:
+        for index, result in done:
+            results[index] = result
+    return results
+
+
+_NO_ITEM = object()
 
 
 # Python scalar types whose values are immutable; see ``is_immutable_python_value``.
