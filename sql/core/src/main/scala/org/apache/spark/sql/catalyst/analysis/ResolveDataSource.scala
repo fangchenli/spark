@@ -24,8 +24,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.spark.sql.catalyst.analysis.NamedStreamingRelation
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, UnresolvedDataSource}
 import org.apache.spark.sql.catalyst.rules.Rule
-import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, Unassigned}
-import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
+import org.apache.spark.sql.catalyst.streaming.StreamingRelationV2
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.connector.catalog.{SupportsRead, TableProvider}
@@ -33,8 +32,7 @@ import org.apache.spark.sql.connector.catalog.TableCapability._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.command.DDLUtils
 import org.apache.spark.sql.execution.datasources.{DataSource, LogicalRelation}
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Utils, FileDataSourceV2}
-import org.apache.spark.sql.execution.datasources.v2.python.PythonDataSourceV2
+import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Utils, FileDataSourceV2, NamedTableProvider}
 import org.apache.spark.sql.execution.streaming.runtime.StreamingRelation
 import org.apache.spark.sql.sources.StreamSourceProvider
 import org.apache.spark.sql.types.StructType
@@ -84,44 +82,22 @@ class ResolveDataSource(sparkSession: SparkSession) extends Rule[LogicalPlan] {
         sparkSession,
         userSpecifiedSchema = userSpecifiedSchema,
         className = source,
-        options = optionsWithPath.originalMap)
+        options = optionsWithPath.originalMap,
+        userSpecifiedStreamingSourceName = sourceIdentifyingName.toUserProvided)
       val v1Relation = ds match {
         case _: StreamSourceProvider =>
-          Some(StreamingRelation(v1DataSource, sourceIdentifyingName))
+          Some(StreamingRelation(v1DataSource))
         case _ => None
       }
       ds match {
         // file source v2 does not support streaming yet.
         case provider: TableProvider if !provider.isInstanceOf[FileDataSourceV2] =>
-          val sessionOptions = DataSourceV2Utils.extractSessionConfigs(
-            source = provider, conf = sparkSession.sessionState.conf)
-          val finalOptions =
-            sessionOptions.filter { case (k, _) => !optionsWithPath.contains(k) } ++
-            optionsWithPath.originalMap
-          val dsOptions = new CaseInsensitiveStringMap(finalOptions.asJava)
-          provider match {
-            case p: PythonDataSourceV2 => p.setShortName(source)
-            case _ =>
-          }
-          val table =
-            DataSourceV2Utils.getTableFromProvider(provider, dsOptions, userSpecifiedSchema)
-          import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
-          table match {
-            case _: SupportsRead if table.supportsAny(MICRO_BATCH_READ, CONTINUOUS_READ) =>
-              import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-              StreamingRelationV2(
-                  Some(provider), source, table, dsOptions,
-                  toAttributes(table.columns.asSchema), None, None, v1Relation,
-                  sourceIdentifyingName)
-
-            // fallback to v1
-            // TODO (SPARK-27483): we should move this fallback logic to an analyzer rule.
-            case _ => StreamingRelation(v1DataSource, sourceIdentifyingName)
-          }
+          resolveV2StreamingRelation(
+            provider, source, optionsWithPath, userSpecifiedSchema, v1Relation, v1DataSource)
 
         case _ =>
           // Code path for data source v1.
-          StreamingRelation(v1DataSource, sourceIdentifyingName)
+          StreamingRelation(v1DataSource)
       }
 
     case UnresolvedDataSource(source, userSpecifiedSchema, extraOptions, true, paths) =>
@@ -148,43 +124,58 @@ class ResolveDataSource(sparkSession: SparkSession) extends Rule[LogicalPlan] {
         options = optionsWithPath.originalMap)
       val v1Relation = ds match {
         case _: StreamSourceProvider =>
-          Some(StreamingRelation(v1DataSource, Unassigned))
+          Some(StreamingRelation(v1DataSource))
         case _ => None
       }
       ds match {
         // file source v2 does not support streaming yet.
         case provider: TableProvider if !provider.isInstanceOf[FileDataSourceV2] =>
-          val sessionOptions = DataSourceV2Utils.extractSessionConfigs(
-            source = provider, conf = sparkSession.sessionState.conf)
-          val finalOptions =
-            sessionOptions.filter { case (k, _) => !optionsWithPath.contains(k) } ++
-            optionsWithPath.originalMap
-          val dsOptions = new CaseInsensitiveStringMap(finalOptions.asJava)
-          provider match {
-            case p: PythonDataSourceV2 => p.setShortName(source)
-            case _ =>
-          }
-          val table =
-            DataSourceV2Utils.getTableFromProvider(provider, dsOptions, userSpecifiedSchema)
-          import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
-          table match {
-            case _: SupportsRead if table.supportsAny(MICRO_BATCH_READ, CONTINUOUS_READ) =>
-              import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
-              StreamingRelationV2(
-                  Some(provider), source, table, dsOptions,
-                  toAttributes(table.columns.asSchema), None, None, v1Relation,
-                  Unassigned)
-
-            // fallback to v1
-            // TODO (SPARK-27483): we should move this fallback logic to an analyzer rule.
-            case _ => StreamingRelation(v1DataSource)
-          }
+          resolveV2StreamingRelation(
+            provider, source, optionsWithPath, userSpecifiedSchema, v1Relation, v1DataSource)
 
         case _ =>
           // Code path for data source v1.
           StreamingRelation(v1DataSource)
       }
 
+  }
+
+  /**
+   * Builds the streaming relation for a v2 `TableProvider`: a `StreamingRelationV2` if the
+   * table supports micro-batch or continuous reads, else a v1 `StreamingRelation` fallback.
+   */
+  private def resolveV2StreamingRelation(
+      provider: TableProvider,
+      source: String,
+      optionsWithPath: CaseInsensitiveMap[String],
+      userSpecifiedSchema: Option[StructType],
+      v1Relation: Option[LogicalPlan],
+      v1DataSource: DataSource): LogicalPlan = {
+    val sessionOptions = DataSourceV2Utils.extractSessionConfigs(
+      source = provider, conf = sparkSession.sessionState.conf)
+    val finalOptions =
+      sessionOptions.filter { case (k, _) => !optionsWithPath.contains(k) } ++
+      optionsWithPath.originalMap
+    val dsOptions = new CaseInsensitiveStringMap(finalOptions.asJava)
+    provider match {
+      case p: NamedTableProvider => p.setShortName(source)
+      case _ =>
+    }
+    val table =
+      DataSourceV2Utils.getTableFromProvider(provider, dsOptions, userSpecifiedSchema)
+    import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Implicits._
+    table match {
+      case _: SupportsRead if table.supportsAny(MICRO_BATCH_READ, CONTINUOUS_READ) =>
+        import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
+        StreamingRelationV2(
+            Some(provider), source, table, dsOptions,
+            table.columns.toOutputAttributes, None, None, v1Relation,
+            v1DataSource.streamingSourceIdentifyingName)
+
+      // fallback to v1
+      // TODO (SPARK-27483): we should move this fallback logic to an analyzer rule.
+      case _ => StreamingRelation(v1DataSource)
+    }
   }
 
   private def loadV1BatchSource(

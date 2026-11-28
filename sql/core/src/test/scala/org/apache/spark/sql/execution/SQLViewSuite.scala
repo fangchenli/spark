@@ -20,20 +20,22 @@ package org.apache.spark.sql.execution
 import org.apache.spark.{SparkArithmeticException, SparkException}
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.expressions.{Add, Alias, Divide}
 import org.apache.spark.sql.catalyst.parser.ParseException
 import org.apache.spark.sql.catalyst.plans.logical.Project
 import org.apache.spark.sql.catalyst.trees.Origin
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.internal.SQLConf._
-import org.apache.spark.sql.test.{SharedSparkSession, SQLTestUtils}
+import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 
 class SimpleSQLViewSuite extends SQLViewSuite with SharedSparkSession
 
 /**
  * A suite for testing view related functionality.
  */
-abstract class SQLViewSuite extends QueryTest with SQLTestUtils {
+abstract class SQLViewSuite extends QueryTest {
   import testImplicits._
 
   protected override def beforeAll(): Unit = {
@@ -464,19 +466,34 @@ abstract class SQLViewSuite extends QueryTest with SQLTestUtils {
 
   test("error handling: fail if the temp view name contains the database prefix") {
     // Fully qualified table name like "database.table" is not allowed for temporary view
-    val e = intercept[ParseException] {
-      sql("CREATE OR REPLACE TEMPORARY VIEW default.myabcdview AS SELECT * FROM jt")
-    }
-    assert(e.message.contains(
-      "CREATE TEMPORARY VIEW or the corresponding Dataset APIs only accept single-part view names"))
+    val sqlText = "CREATE OR REPLACE TEMPORARY VIEW default.myabcdview AS SELECT * FROM jt"
+    checkError(
+      exception = intercept[ParseException] {
+        sql(sqlText)
+      },
+      condition = "INVALID_TEMP_OBJ_QUALIFIER",
+      sqlState = "42602",
+      parameters = Map(
+        "objectType" -> "VIEW",
+        "objectName" -> "`myabcdview`",
+        "qualifier" -> "`default`"),
+      context = ExpectedContext(
+        fragment = sqlText,
+        start = 0,
+        stop = sqlText.length - 1))
   }
 
   test("error handling: disallow IF NOT EXISTS for CREATE TEMPORARY VIEW") {
     withTempView("myabcdview") {
-      val e = intercept[ParseException] {
-        sql("CREATE TEMPORARY VIEW IF NOT EXISTS myabcdview AS SELECT * FROM jt")
-      }
-      assert(e.message.contains("It is not allowed to define a TEMPORARY view with IF NOT EXISTS"))
+      val sqlText = "CREATE TEMPORARY VIEW IF NOT EXISTS myabcdview AS SELECT * FROM jt"
+      checkError(
+        exception = intercept[ParseException] {
+          sql(sqlText)
+        },
+        condition = "INVALID_SQL_SYNTAX.CREATE_TEMP_VIEW_WITH_IF_NOT_EXISTS",
+        sqlState = "42000",
+        parameters = Map.empty,
+        context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
     }
   }
 
@@ -627,11 +644,18 @@ abstract class SQLViewSuite extends QueryTest with SQLTestUtils {
 
       sql("DROP VIEW testView")
 
-      val e = intercept[ParseException] {
-        sql("CREATE OR REPLACE VIEW IF NOT EXISTS testView AS SELECT id FROM jt")
-      }
-      assert(e.message.contains(
-        "CREATE VIEW with both IF NOT EXISTS and REPLACE is not allowed"))
+      val sqlText = "CREATE OR REPLACE VIEW IF NOT EXISTS testView AS SELECT id FROM jt"
+      checkError(
+        exception = intercept[ParseException] {
+          sql(sqlText)
+        },
+        condition = "CREATE_VIEW_WITH_IF_NOT_EXISTS_AND_REPLACE",
+        sqlState = "42601",
+        parameters = Map("viewName" -> "testView"),
+        context = ExpectedContext(
+          fragment = sqlText,
+          start = 0,
+          stop = sqlText.length - 1))
     }
   }
 
@@ -992,6 +1016,19 @@ abstract class SQLViewSuite extends QueryTest with SQLTestUtils {
       checkError(
         exception = intercept[AnalysisException] {
           sql("ALTER VIEW view1 AS SELECT * FROM jt WHERE EXISTS (SELECT 1 FROM view2)")
+        },
+        condition = "RECURSIVE_VIEW",
+        parameters = Map(
+          "viewIdent" -> s"`$SESSION_CATALOG_NAME`.`default`.`view1`",
+          "newPath" -> (s"`$SESSION_CATALOG_NAME`.`default`.`view1` -> " +
+            s"`$SESSION_CATALOG_NAME`.`default`.`view2` -> " +
+            s"`$SESSION_CATALOG_NAME`.`default`.`view1`"))
+      )
+
+      // Detect cyclic view references from subqueries nested in larger expressions.
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("ALTER VIEW view1 AS SELECT * FROM jt WHERE id = (SELECT id FROM view2)")
         },
         condition = "RECURSIVE_VIEW",
         parameters = Map(
@@ -1389,6 +1426,286 @@ abstract class SQLViewSuite extends QueryTest with SQLTestUtils {
             }
           }
         }
+      }
+    }
+  }
+
+  test("SPARK-56639: permanent view uses frozen SQL path") {
+    withSQLConf(PATH_ENABLED.key -> "true") {
+      withDatabase("path_view_db_a", "path_view_db_b") {
+        withTable("path_view_db_a.frozen_t", "path_view_db_b.frozen_t") {
+          withView("default.v_path_frozen") {
+            sql("USE default")
+            sql("CREATE DATABASE path_view_db_a")
+            sql("CREATE DATABASE path_view_db_b")
+            sql("CREATE TABLE path_view_db_a.frozen_t USING parquet AS SELECT 1 AS id")
+            sql("CREATE TABLE path_view_db_b.frozen_t USING parquet AS SELECT 2 AS id")
+            try {
+              sql("SET PATH = spark_catalog.path_view_db_a, system.builtin")
+              sql("CREATE VIEW default.v_path_frozen AS SELECT id FROM frozen_t")
+              sql("SET PATH = spark_catalog.path_view_db_b, system.builtin")
+
+              checkAnswer(sql("SELECT id FROM frozen_t"), Row(2))
+              checkAnswer(sql("SELECT id FROM default.v_path_frozen"), Row(1))
+            } finally {
+              sql("SET PATH = DEFAULT_PATH")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-56639: malformed persisted view path fails analysis") {
+    withView("default.v_bad_path_metadata") {
+      sql("CREATE VIEW default.v_bad_path_metadata AS SELECT 1 AS id")
+      val ident = TableIdentifier("v_bad_path_metadata", Some("default"))
+      val metadata = spark.sessionState.catalog.getTableMetadata(ident)
+      val corrupted = metadata.copy(
+        properties = metadata.properties + (CatalogTable.VIEW_RESOLUTION_PATH -> "{bad-json"))
+      spark.sessionState.catalog.alterTable(corrupted)
+
+      val e = intercept[AnalysisException] {
+        sql("SELECT * FROM default.v_bad_path_metadata").collect()
+      }
+      assert(e.getMessage.contains("Invalid stored SQL path metadata for view"), e.getMessage)
+    }
+  }
+
+  test("SPARK-56853: stored view path is ignored when PATH is disabled at read time") {
+    // A view created with PATH enabled persists two things in metadata: the frozen
+    // resolution path AND the creator session's current catalog+namespace at CREATE
+    // VIEW time (the view's `viewCatalogAndNamespace` property). If the reader's
+    // session has `spark.sql.path.enabled=false`, the pinned entries are intentionally
+    // dropped (`CatalogManager.resolutionPathEntriesForAnalysis`); the view body's
+    // unqualified references fall back to that captured catalog+namespace, which is
+    // the creator's USE state at CREATE time -- NOT the schema the view physically
+    // lives in (the two coincide below only because the test runs
+    // `USE spark_catalog.compat_view_b` before CREATE VIEW). Verify both directions:
+    //   - fully-qualified bodies keep working (qualification doesn't depend on PATH),
+    //   - unqualified bodies that relied on the frozen path now resolve via the
+    //     captured viewCatalogAndNamespace.
+    withDatabase("compat_view_a", "compat_view_b") {
+      sql("CREATE DATABASE compat_view_a")
+      sql("CREATE DATABASE compat_view_b")
+      withTable(
+          "compat_view_a.compat_t",
+          "compat_view_b.compat_t") {
+        sql("CREATE TABLE compat_view_a.compat_t USING parquet AS SELECT 1 AS id")
+        sql("CREATE TABLE compat_view_b.compat_t USING parquet AS SELECT 2 AS id")
+        withView(
+            "compat_view_b.v_unq_path",
+            "compat_view_b.v_fq_path") {
+          // Create both views with USE compat_view_b in effect so the stored
+          // viewCatalogAndNamespace points at compat_view_b, then SET PATH=a so the
+          // frozen path pins compat_view_a.
+          withSQLConf(PATH_ENABLED.key -> "true") {
+            try {
+              sql("USE spark_catalog.compat_view_b")
+              sql("SET PATH = spark_catalog.compat_view_a, system.builtin")
+              sql(
+                """
+                  |CREATE VIEW compat_view_b.v_unq_path AS
+                  |SELECT id FROM compat_t
+                  |""".stripMargin)
+              sql(
+                """
+                  |CREATE VIEW compat_view_b.v_fq_path AS
+                  |SELECT id FROM spark_catalog.compat_view_a.compat_t
+                  |""".stripMargin)
+            } finally {
+              sql("SET PATH = DEFAULT_PATH")
+              sql("USE spark_catalog.default")
+            }
+          }
+
+          // Now read with PATH disabled. The fully-qualified view body is independent of
+          // PATH and must keep returning rows from compat_view_a. The unqualified-body view
+          // drops its frozen-path pin and falls back to viewCatalogAndNamespace
+          // (compat_view_b), so unqualified `compat_t` resolves to compat_view_b.compat_t.
+          withSQLConf(PATH_ENABLED.key -> "false") {
+            checkAnswer(sql("SELECT id FROM compat_view_b.v_fq_path"), Row(1))
+            checkAnswer(sql("SELECT id FROM compat_view_b.v_unq_path"), Row(2))
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-56853: stored view path with no fallback target fails clearly when PATH is off") {
+    // Same shape as the previous test, but the captured `viewCatalogAndNamespace`
+    // (the creator's USE state at CREATE VIEW time -- set here via
+    // `USE spark_catalog.compat_home_only`) does NOT contain the unqualified name.
+    // Under PATH disabled the analyzer cannot fall back anywhere, so the lookup
+    // must raise TABLE_OR_VIEW_NOT_FOUND against that captured catalog+namespace.
+    withDatabase("compat_home_only", "compat_referenced") {
+      sql("CREATE DATABASE compat_home_only")
+      sql("CREATE DATABASE compat_referenced")
+      withTable("compat_referenced.only_here") {
+        sql("CREATE TABLE compat_referenced.only_here USING parquet AS SELECT 7 AS id")
+        withView("compat_home_only.v_unq_home") {
+          withSQLConf(PATH_ENABLED.key -> "true") {
+            try {
+              sql("USE spark_catalog.compat_home_only")
+              sql("SET PATH = spark_catalog.compat_referenced, system.builtin")
+              sql(
+                """
+                  |CREATE VIEW compat_home_only.v_unq_home AS
+                  |SELECT id FROM only_here
+                  |""".stripMargin)
+            } finally {
+              sql("SET PATH = DEFAULT_PATH")
+              sql("USE spark_catalog.default")
+            }
+          }
+
+          withSQLConf(PATH_ENABLED.key -> "false") {
+            val e = intercept[AnalysisException] {
+              sql("SELECT id FROM compat_home_only.v_unq_home").collect()
+            }
+            assert(e.getCondition == "TABLE_OR_VIEW_NOT_FOUND" ||
+                e.getMessage.contains("TABLE_OR_VIEW_NOT_FOUND"),
+              s"Expected TABLE_OR_VIEW_NOT_FOUND; got: ${e.getCondition}: ${e.getMessage}")
+          }
+        }
+      }
+    }
+  }
+
+  // Regression guard: frozen resolution path must not leak into CURRENT_SCHEMA/CURRENT_PATH.
+  test("SPARK-56639: current_schema/current_path in persisted view use invoker context") {
+    withSQLConf(PATH_ENABLED.key -> "true") {
+      withDatabase("path_ctx_view_a", "path_ctx_view_b") {
+        withView("path_ctx_view_a.v_ctx") {
+          sql("CREATE DATABASE path_ctx_view_a")
+          sql("CREATE DATABASE path_ctx_view_b")
+          try {
+            sql("USE path_ctx_view_a")
+            sql(
+              """
+                |CREATE VIEW path_ctx_view_a.v_ctx AS
+                |SELECT current_schema() AS cs, current_path() AS cp
+                |""".stripMargin)
+
+            sql("USE path_ctx_view_b")
+            sql("SET PATH = DEFAULT_PATH")
+            val row = sql("SELECT cs, cp FROM path_ctx_view_a.v_ctx").head()
+            val currentSchema = row.getString(0)
+            val currentPath = row.getString(1)
+
+            assert(currentSchema == "path_ctx_view_b",
+              s"Expected invoker current_schema, got: $currentSchema")
+            assert(currentPath.contains("path_ctx_view_b"),
+              s"Expected invoker current_path to include path_ctx_view_b, got: $currentPath")
+            assert(!currentPath.contains("path_ctx_view_a"),
+              s"Did not expect creator schema in current_path, got: $currentPath")
+          } finally {
+            sql("SET PATH = DEFAULT_PATH")
+            sql("USE default")
+          }
+        }
+      }
+    }
+  }
+
+  private def viewQueryColumnNames(viewName: String): Seq[String] =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName)).viewQueryColumnNames
+
+  private def viewProperties(viewName: String): Map[String, String] =
+    spark.sessionState.catalog.getTableMetadata(TableIdentifier(viewName)).properties
+
+  private def viewQueryOutputPropertyKeys(viewName: String): Set[String] =
+    viewProperties(viewName).keySet.filter(_.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))
+
+  // Stores query column names the way older versions did for EVOLUTION views.
+  private def setViewQueryColumnNames(viewName: String, names: String*): Unit = {
+    val cols = names.zipWithIndex.map { case (name, i) =>
+      s"'${CatalogTable.VIEW_QUERY_OUTPUT_COLUMN_NAME_PREFIX}$i' = '$name'"
+    }
+    sql(s"ALTER VIEW $viewName SET TBLPROPERTIES (" +
+      s"'${CatalogTable.VIEW_QUERY_OUTPUT_NUM_COLUMNS}' = '${names.length}', " +
+      s"${cols.mkString(", ")})")
+  }
+
+  test("schema sync of an EVOLUTION view removes stale query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT, c2 INT) USING parquet")
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
+        sql("ALTER VIEW v SET TBLPROPERTIES ('note' = 'kept')")
+        setViewQueryColumnNames("v", "c1", "c2")
+        assert(viewQueryOutputPropertyKeys("v").size == 3)
+        // Hive adds properties of its own, so compare the user property and view metadata only.
+        def keptProperties: Map[String, String] = viewProperties("v").filter { case (k, _) =>
+          k == "note" || (k.startsWith(CatalogTable.VIEW_PREFIX) &&
+            !k.startsWith(CatalogTable.VIEW_QUERY_OUTPUT_PREFIX))
+        }
+        val propsBefore = keptProperties
+
+        sql("DROP TABLE t")
+        sql("CREATE TABLE t (c2 INT, c1 INT) USING parquet")
+        sql("INSERT INTO t VALUES (20, 10)")
+        // The read syncs the view schema to the new column order.
+        checkAnswer(sql("SELECT c1, c2 FROM v"), Row(10, 20))
+        assert(viewQueryOutputPropertyKeys("v").isEmpty)
+        assert(keptProperties == propsBefore)
+
+        sql("ALTER VIEW v WITH SCHEMA BINDING")
+        checkAnswer(sql("SELECT c1, c2 FROM v"), Row(10, 20))
+      }
+    }
+  }
+
+  test("schema sync of an EVOLUTION view with a new column removes stale query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT, c2 INT) USING parquet")
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
+        setViewQueryColumnNames("v", "c1", "c2")
+
+        sql("DROP TABLE t")
+        sql("CREATE TABLE t (c1 INT, c2 INT, c3 INT) USING parquet")
+        sql("INSERT INTO t VALUES (10, 20, 30)")
+        // The read syncs the view schema to the new column count.
+        checkAnswer(sql("SELECT * FROM v"), Row(10, 20, 30))
+        assert(viewQueryOutputPropertyKeys("v").isEmpty)
+
+        sql("ALTER VIEW v WITH SCHEMA BINDING")
+        checkAnswer(sql("SELECT * FROM v"), Row(10, 20, 30))
+      }
+    }
+  }
+
+  test("reading an unchanged EVOLUTION view keeps its stored query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT, c2 INT) USING parquet")
+        sql("INSERT INTO t VALUES (10, 20)")
+        sql("CREATE VIEW v WITH SCHEMA EVOLUTION AS SELECT * FROM t")
+        setViewQueryColumnNames("v", "c1", "c2")
+
+        // The schema did not change, so the read does not write the view.
+        checkAnswer(sql("SELECT c1, c2 FROM v"), Row(10, 20))
+        assert(viewQueryColumnNames("v") == Seq("c1", "c2"))
+      }
+    }
+  }
+
+  test("schema sync of a TYPE EVOLUTION view keeps its query column names") {
+    withTable("t") {
+      withView("v") {
+        sql("CREATE TABLE t (c1 INT) USING parquet")
+        sql("CREATE VIEW v (a) WITH SCHEMA TYPE EVOLUTION AS SELECT * FROM t")
+        assert(viewQueryColumnNames("v") == Seq("c1"))
+
+        sql("DROP TABLE t")
+        sql("CREATE TABLE t (c1 BIGINT) USING parquet")
+        sql("INSERT INTO t VALUES (1)")
+        // The read syncs the view schema to the new type.
+        checkAnswer(sql("SELECT a FROM v"), Row(1L))
+        val meta = spark.sessionState.catalog.getTableMetadata(TableIdentifier("v"))
+        assert(meta.schema.fields.map(_.dataType).toSeq == Seq(LongType))
+        assert(meta.viewQueryColumnNames == Seq("c1"))
       }
     }
   }

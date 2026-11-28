@@ -15,37 +15,18 @@
 # limitations under the License.
 #
 
-import os
-import sys
-import unittest
 import datetime
 import decimal
+import unittest
 from typing import List
 
+import numpy as np
 import pandas
 import pandas as pd
 from pandas.api.types import CategoricalDtype
-import numpy as np
 
+from pyspark import pandas as ps
 from pyspark.loose_version import LooseVersion
-from pyspark.sql.types import (
-    ArrayType,
-    BinaryType,
-    BooleanType,
-    FloatType,
-    IntegerType,
-    LongType,
-    StringType,
-    StructField,
-    StructType,
-    ByteType,
-    ShortType,
-    DateType,
-    DecimalType,
-    DoubleType,
-    TimestampType,
-)
-
 from pyspark.pandas.typedef import (
     as_spark_type,
     extension_dtypes_available,
@@ -54,7 +35,23 @@ from pyspark.pandas.typedef import (
     infer_return_type,
     pandas_on_spark_type,
 )
-from pyspark import pandas as ps
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    BooleanType,
+    ByteType,
+    DateType,
+    DecimalType,
+    DoubleType,
+    FloatType,
+    IntegerType,
+    LongType,
+    ShortType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
@@ -100,7 +97,17 @@ class TypeHintTestsMixin:
 
         expected = StructType([StructField("c0", DoubleType()), StructField("c1", StringType())])
         inferred = infer_return_type(func)
-        self.assertEqual(inferred.dtypes, [np.float64, np.str_])
+        self.assertEqual(
+            inferred.dtypes,
+            [
+                np.float64,
+                (
+                    np.str_
+                    if LooseVersion(pd.__version__) < LooseVersion("3.0.0")
+                    else pd.StringDtype(na_value=np.nan)
+                ),
+            ],
+        )
         self.assertEqual(inferred.spark_type, expected)
 
         def func() -> "pandas.DataFrame[float]":
@@ -123,7 +130,17 @@ class TypeHintTestsMixin:
 
         expected = StructType([StructField("c0", DoubleType()), StructField("c1", StringType())])
         inferred = infer_return_type(func)
-        self.assertEqual(inferred.dtypes, [np.float64, np.str_])
+        self.assertEqual(
+            inferred.dtypes,
+            [
+                np.float64,
+                (
+                    np.str_
+                    if LooseVersion(pd.__version__) < LooseVersion("3.0.0")
+                    else pd.StringDtype(na_value=np.nan)
+                ),
+            ],
+        )
         self.assertEqual(inferred.spark_type, expected)
 
         def func() -> pd.DataFrame[np.float64]:
@@ -174,7 +191,17 @@ class TypeHintTestsMixin:
 
         expected = StructType([StructField("a", DoubleType()), StructField("b", StringType())])
         inferred = infer_return_type(func)
-        self.assertEqual(inferred.dtypes, [np.float64, np.str_])
+        self.assertEqual(
+            inferred.dtypes,
+            [
+                np.float64,
+                (
+                    np.str_
+                    if LooseVersion(pd.__version__) < LooseVersion("3.0.0")
+                    else pd.StringDtype(na_value=np.nan)
+                ),
+            ],
+        )
         self.assertEqual(inferred.spark_type, expected)
 
         def func() -> "pd.DataFrame['a': float, 'b': int]":  # noqa: F821
@@ -329,12 +356,26 @@ class TypeHintTestsMixin:
             float: (np.float64, DoubleType()),
             # string
             np.str_: (np.str_, StringType()),
-            str: (np.str_, StringType()),
+            str: (
+                (
+                    np.str_
+                    if LooseVersion(pd.__version__) < LooseVersion("3.0.0")
+                    else pd.StringDtype(na_value=np.nan)
+                ),
+                StringType(),
+            ),
             # bool
             bool: (np.bool_, BooleanType()),
             # datetime
             np.datetime64: (np.datetime64, TimestampType()),
-            datetime.datetime: (np.dtype("datetime64[ns]"), TimestampType()),
+            datetime.datetime: (
+                (
+                    np.dtype("datetime64[ns]")
+                    if LooseVersion(pd.__version__) < LooseVersion("3.0.0")
+                    else np.dtype("datetime64[us]")
+                ),
+                TimestampType(),
+            ),
             # DateType
             datetime.date: (np.dtype("object"), DateType()),
             # DecimalType
@@ -365,17 +406,15 @@ class TypeHintTestsMixin:
                 (np.dtype("object"), ArrayType(spark_type)),
             )
 
-            # For NumPy typing, NumPy version should be 1.21+
-            if LooseVersion(np.__version__) >= LooseVersion("1.21"):
-                import numpy.typing as ntp
+            import numpy.typing as ntp
 
-                self.assertEqual(
-                    as_spark_type(ntp.NDArray[numpy_or_python_type]), ArrayType(spark_type)
-                )
-                self.assertEqual(
-                    pandas_on_spark_type(ntp.NDArray[numpy_or_python_type]),
-                    (np.dtype("object"), ArrayType(spark_type)),
-                )
+            self.assertEqual(
+                as_spark_type(ntp.NDArray[numpy_or_python_type]), ArrayType(spark_type)
+            )
+            self.assertEqual(
+                pandas_on_spark_type(ntp.NDArray[numpy_or_python_type]),
+                (np.dtype("object"), ArrayType(spark_type)),
+            )
 
         with self.assertRaisesRegex(TypeError, "Type uint64 was not understood."):
             as_spark_type(np.dtype("uint64"))

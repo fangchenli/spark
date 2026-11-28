@@ -23,6 +23,10 @@ import org.apache.spark.sql.catalyst.util.CollationFactory
 /**
  * A data type representing fixed-length character strings with a specified length.
  *
+ * A standalone collated `CharType` writes its collation inline in JSON and therefore requires a
+ * current reader. Within a [[StructField]], schema JSON stores the collation in field metadata
+ * and emits an uncollated `char(n)` type so older readers can still read the schema.
+ *
  * @param length
  *   The fixed length of the char string (must be non-negative)
  * @param collation
@@ -39,10 +43,10 @@ case class CharType private[sql] (length: Int, collation: Option[Int])
 
   override def defaultSize: Int = length
   override def typeName: String =
-    if (isUTF8BinaryCollation) s"char($length)"
+    if (collation.isEmpty) s"char($length)"
     else s"char($length) collate $collationName"
   override def toString: String =
-    if (isUTF8BinaryCollation) s"CharType($length)"
+    if (collation.isEmpty) s"CharType($length)"
     else s"CharType($length, $collationName)"
   private[spark] override def asNullable: CharType = this
 

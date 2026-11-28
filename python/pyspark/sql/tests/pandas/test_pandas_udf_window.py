@@ -15,30 +15,30 @@
 # limitations under the License.
 #
 
-import unittest
 import logging
+import unittest
 from decimal import Decimal
 
 from pyspark.errors import AnalysisException, PythonException
+from pyspark.sql import Row
 from pyspark.sql import functions as sf
-from pyspark.sql.functions import udf, pandas_udf, PandasUDFType
-from pyspark.sql.window import Window
+from pyspark.sql.functions import PandasUDFType, pandas_udf, udf
 from pyspark.sql.types import (
     DecimalType,
+    DoubleType,
+    FloatType,
     IntegerType,
     LongType,
-    FloatType,
-    DoubleType,
 )
-from pyspark.testing.sqlutils import (
-    ReusedSQLTestCase,
+from pyspark.sql.window import Window
+from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.utils import (
+    assertDataFrameEqual,
     have_pandas,
     have_pyarrow,
     pandas_requirement_message,
     pyarrow_requirement_message,
 )
-from pyspark.testing.utils import assertDataFrameEqual
-from pyspark.sql import Row
 from pyspark.util import is_remote_only
 
 if have_pandas:
@@ -605,7 +605,7 @@ class WindowPandasUDFTestsMixin:
                 mean_udf = pandas_udf(lambda v: value, t, PandasUDFType.GROUPED_AGG)
                 result = df.select(mean_udf(df["v"]).over(w)).first()[0]
                 assert result == Decimal("1.0")
-                assert type(result) == Decimal
+                assert isinstance(result, Decimal)
 
     def test_arrow_cast_str_to_numeric(self):
         df = self.data

@@ -19,7 +19,7 @@ package org.apache.spark.sql.connect.execution
 
 import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 import com.google.protobuf.ByteString
 import io.grpc.stub.StreamObserver
@@ -36,12 +36,13 @@ import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralP
 import org.apache.spark.sql.connect.config.Connect.{CONNECT_GRPC_ARROW_MAX_BATCH_SIZE, CONNECT_SESSION_RESULT_CHUNKING_MAX_CHUNK_SIZE}
 import org.apache.spark.sql.connect.planner.{InvalidInputErrors, SparkConnectPlanner}
 import org.apache.spark.sql.connect.service.ExecuteHolder
-import org.apache.spark.sql.connect.utils.{MetricGenerator, PipelineAnalysisContextUtils}
-import org.apache.spark.sql.execution.{DoNotCleanup, LocalTableScanExec, QueryExecution, RemoveShuffleFiles, SkipMigration, SQLExecution}
+import org.apache.spark.sql.connect.utils.{ErrorUtils, MetricGenerator, PipelineAnalysisContextUtils}
+import org.apache.spark.sql.execution.{CollectLimitExec, CollectTailExec, DoNotCleanup, LocalTableScanExec, QueryExecution, RemoveShuffleFiles, SkipMigration, SQLExecution}
 import org.apache.spark.sql.execution.arrow.ArrowConverters
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, StructType}
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.sql.util.CloseableIterator
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 /**
  * Handle ExecutePlanRequest where the operation to handle is of `Plan` type.
@@ -114,7 +115,7 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       maxBatchSize: Long,
       timeZoneId: String,
       errorOnDuplicatedFieldNames: Boolean,
-      largeVarTypes: Boolean): Iterator[InternalRow] => Iterator[Batch] = { rows =>
+      largeVarTypes: Boolean): Iterator[InternalRow] => CloseableIterator[Batch] = { rows =>
     val batches = ArrowConverters.toBatchWithSchemaIterator(
       rows,
       schema,
@@ -123,7 +124,11 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       timeZoneId,
       errorOnDuplicatedFieldNames,
       largeVarTypes)
-    batches.map(b => b -> batches.rowCountInLastBatch)
+    new CloseableIterator[Batch] {
+      override def hasNext: Boolean = batches.hasNext
+      override def next(): Batch = batches.next() -> batches.rowCountInLastBatch
+      override def close(): Unit = batches.close()
+    }
   }
 
   def processAsArrowBatches(
@@ -204,14 +209,35 @@ private[execution] class SparkConnectPlanExecution(executeHolder: ExecuteHolder)
       }
       numSent += 1
     }
-
-    dataframe.queryExecution.executedPlan match {
-      case LocalTableScanExec(_, rows, _) =>
-        executePlan.eventsManager.postFinished(Some(rows.length))
+    // On the driver, no task completion listener closes the converter, so close it here in case
+    // the conversion or sending fails, e.g. when the execution is interrupted.
+    def sendLocalRows(rows: Iterator[InternalRow]): Unit = {
+      val batches = converter(rows)
+      Utils.tryWithSafeFinally {
         var offset = 0L
-        converter(rows.iterator).foreach { case (bytes, count) =>
+        batches.foreach { case (bytes, count) =>
           sendBatch(bytes, count, offset)
           offset += count
+        }
+      } {
+        batches.close()
+      }
+    }
+    def sendCollectedRows(rows: Array[InternalRow]): Unit = {
+      executePlan.eventsManager.postFinished(Some(rows.length))
+      sendLocalRows(rows.iterator)
+    }
+    dataframe.queryExecution.executedPlan match {
+      case LocalTableScanExec(_, rows, _, _) =>
+        executePlan.eventsManager.postFinished(Some(rows.length))
+        sendLocalRows(rows.iterator)
+      case collectLimit: CollectLimitExec =>
+        SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectLimitArrow")) {
+          sendCollectedRows(collectLimit.executeCollect())
+        }
+      case collectTail: CollectTailExec =>
+        SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectTailArrow")) {
+          sendCollectedRows(collectTail.executeCollect())
         }
       case _ =>
         SQLExecution.withNewExecutionId(dataframe.queryExecution, Some("collectArrow")) {
@@ -340,22 +366,30 @@ object SparkConnectPlanExecution {
       sessionId: String,
       serverSessionId: String,
       observationAndPlanIds: Map[String, Long],
-      metrics: Map[String, Seq[(Option[String], Any, Option[DataType])]]): ExecutePlanResponse = {
-    val observedMetrics = metrics.map { case (name, values) =>
-      val metrics = ExecutePlanResponse.ObservedMetrics
+      metrics: Map[String, Try[Seq[(Option[String], Any, Option[DataType])]]])
+      : ExecutePlanResponse = {
+    val observedMetrics = metrics.map { case (name, result) =>
+      val metricsBuilder = ExecutePlanResponse.ObservedMetrics
         .newBuilder()
         .setName(name)
-      values.foreach { case (keyOpt, value, dataTypeOpt) =>
-        dataTypeOpt match {
-          case Some(dataType) =>
-            metrics.addValues(toLiteralProto(value, dataType))
-          case None =>
-            metrics.addValues(toLiteralProto(value))
-        }
-        keyOpt.foreach(metrics.addKeys)
+      result match {
+        case Success(values) =>
+          values.foreach { case (keyOpt, value, dataTypeOpt) =>
+            dataTypeOpt match {
+              case Some(dataType) =>
+                metricsBuilder.addValues(toLiteralProto(value, dataType))
+              case None =>
+                metricsBuilder.addValues(toLiteralProto(value))
+            }
+            keyOpt.foreach(metricsBuilder.addKeys)
+          }
+        case Failure(throwable) =>
+          val (rootErrorIdx, errors) = ErrorUtils.throwableToProtoErrors(throwable)
+          metricsBuilder.setRootErrorIdx(rootErrorIdx)
+          metricsBuilder.addAllErrors(errors.asJava)
       }
-      observationAndPlanIds.get(name).foreach(metrics.setPlanId)
-      metrics.build()
+      observationAndPlanIds.get(name).foreach(metricsBuilder.setPlanId)
+      metricsBuilder.build()
     }
     // Prepare a response with the observed metrics.
     ExecutePlanResponse

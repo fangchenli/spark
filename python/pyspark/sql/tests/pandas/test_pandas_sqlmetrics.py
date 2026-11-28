@@ -16,9 +16,10 @@
 #
 
 import unittest
+
 from pyspark.sql.functions import pandas_udf
-from pyspark.testing.sqlutils import (
-    ReusedSQLTestCase,
+from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.utils import (
     have_pandas,
     have_pyarrow,
     pandas_requirement_message,

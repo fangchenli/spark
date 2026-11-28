@@ -16,10 +16,12 @@
 #
 from abc import ABC, abstractmethod
 from collections import UserDict
+from collections.abc import MutableMapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import (
+    TYPE_CHECKING,
     Any,
-    Dict,
     Iterable,
     Iterator,
     List,
@@ -28,15 +30,16 @@ from typing import (
     Tuple,
     Type,
     Union,
-    TYPE_CHECKING,
 )
 
-from pyspark.sql import Row
-from pyspark.sql.types import StructType
 from pyspark.errors import PySparkNotImplementedError
+from pyspark.sql import Row
+from pyspark.sql.streaming.datasource import ReadAllAvailable, ReadLimit
+from pyspark.sql.types import StructType
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
+
     from pyspark.sql.session import SparkSession
 
 __all__ = [
@@ -51,6 +54,13 @@ __all__ = [
     "DataSourceRegistration",
     "InputPartition",
     "WriterCommitMessage",
+    "SortDirection",
+    "NullOrdering",
+    "SortOrder",
+    "Distribution",
+    "UnspecifiedDistribution",
+    "ClusteredDistribution",
+    "OrderedDistribution",
     "Filter",
     "EqualTo",
     "EqualNullSafe",
@@ -81,10 +91,10 @@ class DataSource(ABC):
     After implementing this interface, you can start to load your data source using
     ``spark.read.format(...).load()`` and save data using ``df.write.format(...).save()``.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
-    def __init__(self, options: Dict[str, str]) -> None:
+    def __init__(self, options: MutableMapping[str, str]) -> None:
         """
         Initializes the data source with user-provided options.
 
@@ -267,7 +277,7 @@ A tuple of strings representing a column reference.
 
 For example, `("a", "b", "c")` represents the column `a.b.c`.
 
-.. versionadded: 4.1.0
+.. versionadded:: 4.1.0
 """
 
 
@@ -276,7 +286,7 @@ class Filter(ABC):
     """
     The base class for filters used for filter pushdown.
 
-    .. versionadded: 4.1.0
+    .. versionadded:: 4.1.0
 
     Notes
     -----
@@ -475,7 +485,7 @@ class InputPartition:
     A base class representing an input partition returned by the `partitions()`
     method of :class:`DataSourceReader`.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
 
     Notes
     -----
@@ -513,7 +523,7 @@ class DataSourceReader(ABC):
     A base class for data source readers. Data source readers are responsible for
     outputting data from a data source.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
     def pushFilters(self, filters: List["Filter"]) -> Iterable["Filter"]:
@@ -526,14 +536,23 @@ class DataSourceReader(ABC):
         can improve performance by reducing the amount of data that needs to be
         processed by Spark.
 
-        This method is called once during query planning. By default, it returns
-        all filters, indicating that no filters can be pushed down. Subclasses can
-        override this method to implement filter pushdown.
+        This method may be called more than once during query planning, on separate reader
+        instances (see the note below). By default, it returns all filters, indicating that no
+        filters can be pushed down. Subclasses can override this method to implement filter
+        pushdown.
+
+        .. note::
+            When limit pushdown is enabled (see :meth:`pushLimit`), planning may create
+            additional reader instances and call this method on each with the same filters, so
+            that a reader reaches the same state before a limit is pushed and read planning runs
+            only after the limit is known. Implementations must therefore be deterministic --
+            returning a different set of supported filters across calls fails the query -- and
+            must not rely on side effects outside of `self`.
 
         It's recommended to implement this method only for data sources that natively
         support filtering, such as databases and GraphQL APIs.
 
-        .. versionadded: 4.1.0
+        .. versionadded:: 4.1.0
 
         Parameters
         ----------
@@ -577,6 +596,83 @@ class DataSourceReader(ABC):
         """
         return filters
 
+    def pushLimit(self, limit: int) -> bool:
+        """
+        Called with the maximum number of rows that the query needs from this data source.
+
+        Limit pushdown allows the data source to fetch less data, for example by adding a
+        `LIMIT` clause to a SQL query or a page size parameter to a REST request.
+
+        This method is called once during query planning, before :meth:`partitions` and
+        :meth:`read`. By default, it returns False, indicating that the limit cannot be
+        pushed down. Subclasses can override this method to implement limit pushdown.
+
+        :meth:`pushFilters` is called before this method only when the query has filters that
+        Spark can push down; for a query without them, :meth:`pushFilters` is not called at
+        all. This method may use state that :meth:`pushFilters` set when filters were pushed,
+        but must not assume :meth:`pushFilters` ran: initialize defaults in `__init__` so this
+        method works whether or not it did.
+
+        A limit is only pushed down when every filter was pushed down, because Spark cannot
+        apply a limit before a filter it still has to evaluate itself. To benefit from limit
+        pushdown alongside filters, :meth:`pushFilters` should return an empty iterable.
+
+        Pushing down a limit is only a hint: Spark always applies the limit again after the
+        scan, so it is safe to return True even if `read()` yields more than `limit` rows.
+        Returning True never causes the query to see fewer rows than it requires.
+
+        .. versionadded:: 4.4.0
+
+        Parameters
+        ----------
+        limit : int
+            The maximum number of rows the query needs. Always positive: `LIMIT 0` is
+            optimized into an empty relation and never reaches the data source.
+
+        Returns
+        -------
+        bool
+            True if the data source will use the limit to reduce the amount of data it
+            reads, False otherwise.
+
+        Side effects
+        ------------
+        This method is allowed to modify `self`. The object must remain picklable.
+        Modifications to `self` are visible to the `partitions()` and `read()` methods
+        only when this method returns True. When it returns False, planning proceeds as if
+        `pushLimit` was never called -- `partitions()` and `read()` run on a reader that did
+        not observe these modifications -- so any state they rely on must be initialized in
+        `__init__` instead.
+
+        Notes
+        -----
+        This method is only called when the configuration
+        `spark.sql.python.limitPushdown.enabled` is set to true.
+
+        Examples
+        --------
+        Implement pushLimit to fetch fewer rows from the data source. Initialize the limit in
+        `__init__`, because :meth:`partitions` and :meth:`read` may run even when `pushLimit`
+        was not called -- for a query without a limit, or when this method returned False:
+
+        >>> class MyReader(DataSourceReader):
+        ...     def __init__(self):
+        ...         self.limit = None
+        ...
+        ...     def pushLimit(self, limit):
+        ...         # Save the limit for handling in partitions() and read().
+        ...         self.limit = limit
+        ...         return True
+        ...
+        ...     def partitions(self):
+        ...         # A limit can reduce the number of partitions, since every partition opens
+        ...         # its own connection to the data source.
+        ...         if self.limit is not None:
+        ...             return [InputPartition(None)]
+        ...         return [InputPartition(i) for i in range(16)]
+        """
+        return False
+
     def partitions(self) -> Sequence[InputPartition]:
         """
         Returns an iterator of partitions for this data source.
@@ -587,8 +683,8 @@ class DataSourceReader(ABC):
         partition value to read the data.
 
         This method is called once during query planning. By default, it returns a
-        single partition with the value ``None``. Subclasses can override this method
-        to return multiple partitions.
+        single partition with the value `InputPartition(None)`. Subclasses can override
+        this method to return multiple partitions.
 
         It's recommended to override this method for better performance when reading
         large datasets.
@@ -625,10 +721,7 @@ class DataSourceReader(ABC):
         >>> def partitions(self):
         ...     return [RangeInputPartition(1, 3), RangeInputPartition(5, 10)]
         """
-        raise PySparkNotImplementedError(
-            errorClass="NOT_IMPLEMENTED",
-            messageParameters={"feature": "partitions"},
-        )
+        return [InputPartition(None)]
 
     @abstractmethod
     def read(self, partition: InputPartition) -> Union[Iterator[Tuple], Iterator["RecordBatch"]]:
@@ -642,7 +735,7 @@ class DataSourceReader(ABC):
 
         Parameters
         ----------
-        partition : object
+        partition : InputPartition
             The partition to read. It must be one of the partition values returned by
             :meth:`DataSourceReader.partitions`.
 
@@ -688,7 +781,7 @@ class DataSourceStreamReader(ABC):
     A base class for streaming data source readers. Data source stream readers are responsible
     for outputting data from a streaming data source.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
     def initialOffset(self) -> dict:
@@ -714,9 +807,35 @@ class DataSourceStreamReader(ABC):
             messageParameters={"feature": "initialOffset"},
         )
 
-    def latestOffset(self) -> dict:
+    def latestOffset(self, start: dict, limit: ReadLimit) -> dict:
         """
-        Returns the most recent offset available.
+        Returns the most recent offset available given a read limit. The start offset can be used
+        to figure out how much new data should be read given the limit.
+
+        The `start` will be provided from the return value of :meth:`initialOffset()` for
+        the very first micro-batch, and for subsequent micro-batches, the start offset is the
+        ending offset from the previous micro-batch. The source can return the `start` parameter
+        as it is, if there is no data to process.
+
+        :class:`ReadLimit` can be used by the source to limit the amount of data returned in this
+        call. The implementation should implement :meth:`getDefaultReadLimit()` to provide the
+        proper :class:`ReadLimit` if the source can limit the amount of data returned based on the
+        source options.
+
+        The engine can still call :meth:`latestOffset()` with :class:`ReadAllAvailable` even if the
+        source produces the different read limit from :meth:`getDefaultReadLimit()`, to respect the
+        semantic of trigger. The source must always respect the given readLimit provided by the
+        engine; e.g. if the readLimit is :class:`ReadAllAvailable`, the source must ignore the read
+        limit configured through options.
+
+        .. versionadded:: 4.2.0
+
+        Parameters
+        ----------
+        start : dict
+            The start offset of the microbatch to continue reading from.
+        limit : :class:`ReadLimit`
+            The limit on the amount of data to be returned by this call.
 
         Returns
         -------
@@ -726,13 +845,57 @@ class DataSourceStreamReader(ABC):
 
         Examples
         --------
-        >>> def latestOffset(self):
-        ...     return {"parititon-1": {"index": 3, "closed": True}, "partition-2": {"index": 5}}
+        >>> from pyspark.sql.streaming.datasource import ReadAllAvailable, ReadMaxRows
+        >>> def latestOffset(self, start, limit):
+        ...     # Assume the source has 10 new records between start and latest offset
+        ...     if isinstance(limit, ReadAllAvailable):
+        ...        return {"index": start["index"] + 10}
+        ...     else:  # e.g., limit is ReadMaxRows(5)
+        ...        return {"index": start["index"] + min(10, limit.maxRows)}
         """
+        # NOTE: Previous Spark versions didn't have start offset and read limit parameters for this
+        # method. While Spark will ensure the backward compatibility for existing data sources, the
+        # new data sources are strongly encouraged to implement this new method signature.
         raise PySparkNotImplementedError(
             errorClass="NOT_IMPLEMENTED",
             messageParameters={"feature": "latestOffset"},
         )
+
+    def getDefaultReadLimit(self) -> ReadLimit:
+        """
+        Returns the read limits potentially passed to the data source through options when creating
+        the data source. See the built-in implementations of :class:`ReadLimit` for available read
+        limits.
+
+        Implementing this method is optional. By default, it returns :class:`ReadAllAvailable`,
+        which means there is no limit on the amount of data returned by :meth:`latestOffset()`.
+
+        .. versionadded:: 4.2.0
+        """
+        return ReadAllAvailable()
+
+    def reportLatestOffset(self) -> Optional[dict]:
+        """
+        Returns the most recent offset available. The information is used to report the latest
+        offset in the streaming query status.
+        The source can return `None`, if there is no data to process or the source does not support
+        to this method.
+
+        .. versionadded:: 4.2.0
+
+        Returns
+        -------
+        dict or None
+            A dict or recursive dict whose key and value are primitive types, which includes
+            Integer, String and Boolean.
+            Returns `None` if the source does not support reporting latest offset.
+
+        Examples
+        --------
+        >>> def reportLatestOffset(self):
+        ...     return {"partition-1": {"index": 100}, "partition-2": {"index": 200}}
+        """
+        return None
 
     def partitions(self, start: dict, end: dict) -> Sequence[InputPartition]:
         """
@@ -826,7 +989,7 @@ class SimpleDataSourceStreamReader(ABC):
     Use :class:`DataSourceStreamReader` when read throughput is high and can't be handled
     by a single process.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
     def initialOffset(self) -> dict:
@@ -909,13 +1072,301 @@ class SimpleDataSourceStreamReader(ABC):
         ...
 
 
+class SortDirection(Enum):
+    """
+    The direction of a sort order used for write-side required ordering.
+
+    .. versionadded:: 4.5.0
+    """
+
+    ASCENDING = "ascending"
+    DESCENDING = "descending"
+
+
+class NullOrdering(Enum):
+    """
+    Where null values are placed relative to non-null values in a sort order.
+
+    .. versionadded:: 4.5.0
+    """
+
+    NULLS_FIRST = "nulls_first"
+    NULLS_LAST = "nulls_last"
+
+
+@dataclass(frozen=True)
+class SortOrder:
+    """
+    A single sort expression used by :meth:`DataSourceWriter.requiredOrdering`.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    column : tuple of str
+        The column to sort by, as a non-empty :class:`ColumnPath`.
+    direction : :class:`SortDirection`, optional
+        Sort direction, ascending by default.
+    nullOrdering : :class:`NullOrdering`, optional
+        Where nulls are placed. When not given, Spark uses the default for the
+        direction: nulls first for ascending, nulls last for descending.
+
+    Examples
+    --------
+    >>> from pyspark.sql.datasource import SortOrder, SortDirection
+    >>> SortOrder(("year",))
+    SortOrder(column=('year',), direction=<SortDirection.ASCENDING: 'ascending'>, nullOrdering=None)
+    >>> SortOrder(("ts",), SortDirection.DESCENDING)  # doctest: +ELLIPSIS
+    SortOrder(column=('ts',), direction=<SortDirection.DESCENDING: 'descending'>, ...)
+    """
+
+    column: ColumnPath
+    direction: SortDirection = SortDirection.ASCENDING
+    nullOrdering: Optional[NullOrdering] = None
+
+
+@dataclass(frozen=True)
+class Distribution(ABC):
+    """
+    The base class for distributions returned by
+    :meth:`DataSourceWriter.requiredDistribution`.
+
+    .. versionadded:: 4.5.0
+
+    See Also
+    --------
+    UnspecifiedDistribution
+    ClusteredDistribution
+    OrderedDistribution
+    """
+
+
+@dataclass(frozen=True)
+class UnspecifiedDistribution(Distribution):
+    """
+    A distribution that makes no promises about the co-location of data.
+
+    This is the default: Spark writes each input partition as it is.
+
+    .. versionadded:: 4.5.0
+    """
+
+
+@dataclass(frozen=True)
+class ClusteredDistribution(Distribution):
+    """
+    A distribution where rows sharing the same values for `clustering` are
+    co-located in the same partition.
+
+    Spark satisfies this with a hash repartition on the clustering columns.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    clustering : tuple of :class:`ColumnPath`\\s
+        The columns to cluster by, each a non-empty :class:`ColumnPath`. Must not
+        be empty.
+
+    Examples
+    --------
+    >>> from pyspark.sql.datasource import ClusteredDistribution
+    >>> ClusteredDistribution((("year",), ("month",)))
+    ClusteredDistribution(clustering=(('year',), ('month',)))
+    """
+
+    clustering: Tuple[ColumnPath, ...]
+
+
+@dataclass(frozen=True)
+class OrderedDistribution(Distribution):
+    """
+    A distribution where rows are ordered across partitions according to
+    `ordering`, though not necessarily within a partition.
+
+    Spark satisfies this with a range repartition on the ordering expressions.
+
+    .. versionadded:: 4.5.0
+
+    Parameters
+    ----------
+    ordering : tuple of :class:`SortOrder`\\s
+        The sort orders to range-partition by. Must not be empty.
+
+    Examples
+    --------
+    >>> from pyspark.sql.datasource import OrderedDistribution, SortOrder
+    >>> OrderedDistribution((SortOrder(("year",)),))  # doctest: +ELLIPSIS
+    OrderedDistribution(ordering=(SortOrder(column=('year',), ...),))
+    """
+
+    ordering: Tuple[SortOrder, ...]
+
+
 class DataSourceWriter(ABC):
     """
     A base class for data source writers. Data source writers are responsible for saving
     the data to the data source.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
+
+    def requiredDistribution(self) -> Distribution:
+        """
+        Returns the distribution required by this write.
+
+        Spark redistributes incoming records across partitions to satisfy the
+        required distribution before passing them to :meth:`DataSourceWriter.write`.
+        Use this when the sink needs related records grouped in the same task, for
+        example one output file per partition value.
+
+        This method is called once during query planning, and only when
+        `spark.sql.python.writeDistributionAndOrdering.enabled` is set to true;
+        while it is false, a batch write fails if the writer overrides this method.
+        It is not called for streaming writes. Spark calls it on a writer that
+        :meth:`DataSource.writer` creates during planning, separate from the writer
+        that writes the data, so avoid side effects in :meth:`DataSource.writer`.
+        By default it returns :class:`UnspecifiedDistribution`, meaning Spark writes
+        each input partition as it is.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        :class:`Distribution`
+            The required distribution. Either :class:`UnspecifiedDistribution`,
+            :class:`ClusteredDistribution`, or :class:`OrderedDistribution`.
+
+        See Also
+        --------
+        DataSourceWriter.requiredOrdering
+        DataSourceWriter.requiredNumPartitions
+
+        Examples
+        --------
+        Cluster records by the columns the sink partitions its output by:
+
+        >>> from pyspark.sql.datasource import ClusteredDistribution
+        >>> def requiredDistribution(self):
+        ...     return ClusteredDistribution(clustering=(("year",), ("month",)))
+        """
+        return UnspecifiedDistribution()
+
+    def distributionStrictlyRequired(self) -> bool:
+        """
+        Returns whether the required distribution is strict or best-effort.
+
+        When true (the default), Spark strictly satisfies the distribution returned
+        by :meth:`DataSourceWriter.requiredDistribution`. When false, Spark may
+        rebalance partitions to speed up the query, which can split a single
+        distribution value across several tasks.
+
+        Return false only when the sink tolerates a value spanning multiple tasks
+        and would rather avoid skew.
+
+        Ignored when the required distribution is :class:`UnspecifiedDistribution`.
+
+        Like :meth:`DataSourceWriter.requiredDistribution`, this method is called only
+        while planning a batch write when
+        `spark.sql.python.writeDistributionAndOrdering.enabled` is true; while it is
+        false, a batch write fails if the writer overrides this method.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        bool
+            True if the distribution is strictly required, False for best effort.
+        """
+        return True
+
+    def requiredNumPartitions(self) -> int:
+        """
+        Returns the number of partitions required by this write.
+
+        Any value less than 1 (the default) means no requirement. Must not be
+        combined with :meth:`DataSourceWriter.advisoryPartitionSizeInBytes`, and
+        requires a distribution other than :class:`UnspecifiedDistribution`;
+        the query fails at planning time otherwise.
+
+        Like :meth:`DataSourceWriter.requiredDistribution`, this method is called only
+        while planning a batch write when
+        `spark.sql.python.writeDistributionAndOrdering.enabled` is true; while it is
+        false, a batch write fails if the writer overrides this method.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        int
+            The required number of partitions, or 0 for no requirement.
+        """
+        return 0
+
+    def advisoryPartitionSizeInBytes(self) -> int:
+        """
+        Returns the advisory partition size in bytes for this write.
+
+        This is a hint, not a guarantee, and is ignored when adaptive query
+        execution is disabled. Any value less than 1 (the default) means no
+        preference. Must not be combined with
+        :meth:`DataSourceWriter.requiredNumPartitions`, and requires a distribution
+        other than :class:`UnspecifiedDistribution`; the query fails at planning
+        time otherwise.
+
+        Be careful with large values: they reduce write parallelism.
+
+        Like :meth:`DataSourceWriter.requiredDistribution`, this method is called only
+        while planning a batch write when
+        `spark.sql.python.writeDistributionAndOrdering.enabled` is true; while it is
+        false, a batch write fails if the writer overrides this method.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        int
+            The advisory partition size in bytes, or 0 for no preference.
+        """
+        return 0
+
+    def requiredOrdering(self) -> Sequence[SortOrder]:
+        """
+        Returns the ordering required by this write.
+
+        Spark sorts records within each partition to satisfy the required ordering
+        before passing them to :meth:`DataSourceWriter.write`. Use this when the
+        sink writes records sequentially and needs them grouped or sorted, for
+        example to avoid keeping one open file handle per key.
+
+        This method is called once during query planning, and only when
+        `spark.sql.python.writeDistributionAndOrdering.enabled` is set to true;
+        while it is false, a batch write fails if the writer overrides this method.
+        It is not called for streaming writes. Spark calls it on a writer that
+        :meth:`DataSource.writer` creates during planning, separate from the writer
+        that writes the data, so avoid side effects in :meth:`DataSource.writer`.
+        By default it returns an empty list, meaning no ordering is required.
+
+        .. versionadded:: 4.5.0
+
+        Returns
+        -------
+        list of :class:`SortOrder`\\s
+            The required ordering, or an empty list for no requirement.
+
+        See Also
+        --------
+        DataSourceWriter.requiredDistribution
+
+        Examples
+        --------
+        Sort each partition by the sink's partition columns:
+
+        >>> from pyspark.sql.datasource import SortOrder
+        >>> def requiredOrdering(self):
+        ...     return [SortOrder(("year",)), SortOrder(("month",))]
+        """
+        return []
 
     @abstractmethod
     def write(self, iterator: Iterator[Row]) -> "WriterCommitMessage":
@@ -984,7 +1435,7 @@ class DataSourceArrowWriter(DataSourceWriter):
     is optimized for using the Arrow format when writing data. It can offer better performance
     when interfacing with systems or libraries that natively support Arrow.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
     @abstractmethod
@@ -1032,7 +1483,7 @@ class DataSourceStreamWriter(ABC):
     A base class for data stream writers. Data stream writers are responsible for writing
     the data to the streaming sink.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
     @abstractmethod
@@ -1107,7 +1558,7 @@ class DataSourceStreamArrowWriter(DataSourceStreamWriter):
     performance when interfacing with systems or libraries that natively support Arrow for
     streaming use cases.
 
-    .. versionadded: 4.1.0
+    .. versionadded:: 4.1.0
     """
 
     @abstractmethod
@@ -1157,7 +1608,7 @@ class WriterCommitMessage:
     sent back to the driver side as input parameter of :meth:`DataSourceWriter.commit`
     or :meth:`DataSourceWriter.abort` method.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
 
     Notes
     -----
@@ -1172,7 +1623,7 @@ class DataSourceRegistration:
     Wrapper for data source registration. This instance can be accessed by
     :attr:`spark.dataSource`.
 
-    .. versionadded: 4.0.0
+    .. versionadded:: 4.0.0
     """
 
     def __init__(self, sparkSession: "SparkSession"):
@@ -1211,7 +1662,7 @@ class CaseInsensitiveDict(UserDict):
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
+        super().__init__()
         self.update(*args, **kwargs)
 
     def __setitem__(self, key: str, value: Any) -> None:

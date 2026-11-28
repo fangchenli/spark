@@ -17,8 +17,8 @@
 
 from pyspark.pandas.tests.data_type_ops.test_datetime_ops import DatetimeOpsTestsMixin
 from pyspark.pandas.tests.data_type_ops.testing_utils import OpsTestBase
-from pyspark.testing.pandasutils import PandasOnSparkTestUtils
 from pyspark.testing.connectutils import ReusedConnectTestCase
+from pyspark.testing.pandasutils import PandasOnSparkTestUtils
 
 
 class DatetimeOpsParityTests(
@@ -28,6 +28,13 @@ class DatetimeOpsParityTests(
     ReusedConnectTestCase,
 ):
     pass
+
+
+class DatetimeNTZOpsParityTests(DatetimeOpsParityTests):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.spark.conf.set("spark.sql.timestampType", "timestamp_ntz")
 
 
 if __name__ == "__main__":

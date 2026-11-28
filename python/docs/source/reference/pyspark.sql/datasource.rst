@@ -31,14 +31,23 @@ Python Data Source
     DataSource.streamReader
     DataSource.writer
     DataSourceReader.partitions
+    DataSourceReader.pushFilters
+    DataSourceReader.pushLimit
     DataSourceReader.read
     DataSourceRegistration.register
     DataSourceStreamReader.commit
+    DataSourceStreamReader.getDefaultReadLimit
     DataSourceStreamReader.initialOffset
     DataSourceStreamReader.latestOffset
     DataSourceStreamReader.partitions
     DataSourceStreamReader.read
+    DataSourceStreamReader.reportLatestOffset
     DataSourceStreamReader.stop
     DataSourceWriter.abort
+    DataSourceWriter.advisoryPartitionSizeInBytes
     DataSourceWriter.commit
+    DataSourceWriter.distributionStrictlyRequired
+    DataSourceWriter.requiredDistribution
+    DataSourceWriter.requiredNumPartitions
+    DataSourceWriter.requiredOrdering
     DataSourceWriter.write

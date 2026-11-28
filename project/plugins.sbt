@@ -19,7 +19,7 @@ addSbtPlugin("software.purpledragon" % "sbt-checkstyle-plugin" % "4.0.1")
 
 // If you are changing the dependency setting for checkstyle plugin,
 // please check pom.xml in the root of the source tree too.
-libraryDependencies += "com.puppycrawl.tools" % "checkstyle" % "11.0.1"
+libraryDependencies += "com.puppycrawl.tools" % "checkstyle" % "14.4.0"
 
 addSbtPlugin("com.eed3si9n" % "sbt-assembly" % "2.3.1")
 
@@ -33,9 +33,9 @@ addSbtPlugin("com.github.sbt" % "sbt-unidoc" % "0.5.0")
 
 addSbtPlugin("io.spray" % "sbt-revolver" % "0.10.0")
 
-libraryDependencies += "org.ow2.asm"  % "asm" % "9.9"
+libraryDependencies += "org.ow2.asm"  % "asm" % "9.10.1"
 
-libraryDependencies += "org.ow2.asm"  % "asm-commons" % "9.9"
+libraryDependencies += "org.ow2.asm"  % "asm-commons" % "9.10.1"
 
 addSbtPlugin("com.simplytyped" % "sbt-antlr4" % "0.8.3")
 

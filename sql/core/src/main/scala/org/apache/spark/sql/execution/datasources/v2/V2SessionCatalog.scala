@@ -24,7 +24,7 @@ import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.sql.catalyst.{FunctionIdentifier, QualifiedTableName, SQLConfHelper, TableIdentifier}
+import org.apache.spark.sql.catalyst.{QualifiedTableName, SQLConfHelper}
 import org.apache.spark.sql.catalyst.analysis.{NoSuchNamespaceException, NoSuchTableException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogDatabase, CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils, ClusterBySpec, SessionCatalog}
 import org.apache.spark.sql.catalyst.util.TypeUtils._
@@ -45,6 +45,7 @@ import org.apache.spark.util.Utils
  */
 class V2SessionCatalog(catalog: SessionCatalog)
   extends TableCatalog with FunctionCatalog with SupportsNamespaces with SQLConfHelper {
+  import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
   import V2SessionCatalog._
 
   override val defaultNamespace: Array[String] = Array(conf.defaultDatabase)
@@ -293,8 +294,18 @@ class V2SessionCatalog(catalog: SessionCatalog)
     val properties = CatalogV2Util.applyPropertiesChanges(catalogTable.properties, changes)
     val schema = CatalogV2Util.applySchemaChanges(
       catalogTable.schema, changes, catalogTable.provider, "ALTER TABLE")
-    val comment = properties.get(TableCatalog.PROP_COMMENT)
-    val collation = properties.get(TableCatalog.PROP_COLLATION)
+    // These live in dedicated CatalogTable fields and `properties` may not hold them; keep the
+    // fields unless a change names the key.
+    val comment = if (affectsProperty(changes, TableCatalog.PROP_COMMENT)) {
+      properties.get(TableCatalog.PROP_COMMENT)
+    } else {
+      catalogTable.comment
+    }
+    val collation = if (affectsProperty(changes, TableCatalog.PROP_COLLATION)) {
+      properties.get(TableCatalog.PROP_COLLATION)
+    } else {
+      catalogTable.collation
+    }
     val owner = properties.getOrElse(TableCatalog.PROP_OWNER, catalogTable.owner)
     val location = properties.get(TableCatalog.PROP_LOCATION).map(CatalogUtils.stringToURI)
     val storage = if (location.isDefined) {
@@ -322,6 +333,14 @@ class V2SessionCatalog(catalog: SessionCatalog)
     null // Return null to save the `loadTable` call for ALTER TABLE.
   }
 
+  private def affectsProperty(changes: Seq[TableChange], property: String): Boolean = {
+    changes.exists {
+      case set: TableChange.SetProperty => set.property == property
+      case remove: TableChange.RemoveProperty => remove.property == property
+      case _ => false
+    }
+  }
+
   override def purgeTable(ident: Identifier): Boolean = {
     dropTableInternal(ident, purge = true)
   }
@@ -333,8 +352,9 @@ class V2SessionCatalog(catalog: SessionCatalog)
   private def dropTableInternal(ident: Identifier, purge: Boolean = false): Boolean = {
     try {
       loadTable(ident) match {
-        case V1Table(v1Table) if v1Table.tableType == CatalogTableType.VIEW &&
-            !SQLConf.get.getConf(SQLConf.DROP_TABLE_VIEW_ENABLED) =>
+        case V1Table(v1Table)
+            if v1Table.isViewLike &&
+              !SQLConf.get.getConf(SQLConf.DROP_TABLE_VIEW_ENABLED) =>
           throw QueryCompilationErrors.wrongCommandForObjectTypeError(
             operation = "DROP TABLE",
             requiredType = s"${CatalogTableType.EXTERNAL.name} or" +
@@ -365,26 +385,6 @@ class V2SessionCatalog(catalog: SessionCatalog)
     }
 
     catalog.renameTable(oldIdent.asTableIdentifier, newIdent.asTableIdentifier)
-  }
-
-  implicit class TableIdentifierHelper(ident: Identifier) {
-    def asTableIdentifier: TableIdentifier = {
-      ident.namespace match {
-        case Array(db) =>
-          TableIdentifier(ident.name, Some(db))
-        case other =>
-          throw QueryCompilationErrors.requiresSinglePartNamespaceError(other.toImmutableArraySeq)
-      }
-    }
-
-    def asFunctionIdentifier: FunctionIdentifier = {
-      ident.namespace match {
-        case Array(db) =>
-          FunctionIdentifier(ident.name, Some(db))
-        case other =>
-          throw QueryCompilationErrors.requiresSinglePartNamespaceError(other.toImmutableArraySeq)
-      }
-    }
   }
 
   override def namespaceExists(namespace: Array[String]): Boolean = namespace match {
@@ -427,13 +427,10 @@ class V2SessionCatalog(catalog: SessionCatalog)
   override def createNamespace(
       namespace: Array[String],
       metadata: util.Map[String, String]): Unit = namespace match {
-    case Array(db) if !catalog.databaseExists(db) =>
+    case Array(db) =>
       catalog.createDatabase(
         toCatalogDatabase(db, metadata, defaultLocation = Some(catalog.getDefaultDBPath(db))),
         ignoreIfExists = false)
-
-    case Array(_) =>
-      throw QueryCompilationErrors.namespaceAlreadyExistsError(namespace)
 
     case _ =>
       throw QueryExecutionErrors.invalidNamespaceNameError(namespace)
@@ -485,9 +482,10 @@ class V2SessionCatalog(catalog: SessionCatalog)
   override def listFunctions(namespace: Array[String]): Array[Identifier] = {
     namespace match {
       case Array(db) =>
-        catalog.listFunctions(db).filter(_._2 == "USER").map { case (funcIdent, _) =>
-          assert(funcIdent.database.isDefined)
-          Identifier.of(Array(funcIdent.database.get), funcIdent.identifier)
+        // Only persistent USER functions have a database; temp functions are USER but 1-part
+        catalog.listFunctions(db).filter(_._2 == "USER").filter(_._1.database.isDefined).map {
+          case (funcIdent, _) =>
+            Identifier.of(Array(funcIdent.database.get), funcIdent.identifier)
         }.toArray
       case _ =>
         throw QueryCompilationErrors.noSuchNamespaceError(name() +: namespace)

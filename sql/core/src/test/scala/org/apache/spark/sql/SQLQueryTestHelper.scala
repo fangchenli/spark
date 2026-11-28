@@ -50,6 +50,11 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
   protected def replaceNotIncludedMsg(line: String): String = {
     line.replaceAll("#\\d+", "#x")
       .replaceAll("plan_id=\\d+", "plan_id=x")
+      .replaceAll("uuid\\(Some\\(-?\\d+\\)\\)", "uuid(Some(x))")
+      .replaceAll(
+        "(?i)(EventTimeWatermark )\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-" +
+          "[0-9a-f]{4}-[0-9a-f]{12}\\b",
+        "$1xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
       .replaceAll(
         s"Location.*$clsName/",
         s"Location $notIncludedMsg/{warehouse_dir}/")
@@ -92,6 +97,10 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
     // objects such as views. Therefore any following queries that reference these objects should
     // find them in the catalog.
     val df = session.sql(sql)
+    getNormalizedQueryAnalysisResult(df)
+  }
+
+  protected def getNormalizedQueryAnalysisResult(df: DataFrame): (String, Seq[String]) = {
     val schema = df.schema.catalogString
     val analyzed = df.queryExecution.analyzed
     // Determine if the analyzed plan contains any nondeterministic expressions.
@@ -134,9 +143,12 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
    */
   protected def isSemanticallySorted(plan: LogicalPlan): Boolean = plan match {
     case _: Join | _: Aggregate | _: Generate | _: Sample | _: Distinct => false
+    // EXECUTE IMMEDIATE holds its command payload outside the normal child-plan list.
+    case ExecuteImmediateCommand(sourceStatement) => isSemanticallySorted(sourceStatement)
     case _: DescribeCommandBase
          | _: DescribeColumnCommand
          | _: DescribeRelation
+         | _: DescribeTablePartition
          | _: DescribeColumn => true
     case PhysicalOperation(_, _, Sort(_, true, _, _)) => true
     case _ => plan.children.iterator.exists(isSemanticallySorted)
@@ -172,8 +184,13 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
     try {
       result
     } catch {
+      case e: SparkThrowable with Throwable
+          if Option(e.getCondition).contains("PYTHON_EXCEPTION") =>
+        val msg = Option(e.getMessageParameters.get("traceback")).getOrElse("")
+        (emptySchema, Seq(e.getClass.getName, msg))
       case e: SparkThrowable with Throwable if e.getCondition != null =>
-        (emptySchema, Seq(e.getClass.getName, getMessage(e, format)))
+        (emptySchema, Seq(e.getClass.getName,
+          getMessage(e, format).replaceAll("uuid\\(Some\\(-?\\d+\\)\\)", "uuid(Some(x))")))
       case a: AnalysisException =>
         // Do not output the logical plan tree which contains expression IDs.
         // Also implement a crude way of masking expression IDs in the error message
@@ -396,11 +413,16 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
   protected def splitCommentsAndCodes(input: String): (Array[String], Array[String]) =
     input.split("\n").partition { line =>
       val newLine = line.trim
-      newLine.startsWith("--") && !newLine.startsWith("--QUERY-DELIMITER")
+      newLine.startsWith("--") && !newLine.startsWith("--QUERY-DELIMITER") &&
+        newLine != "--DEBUG"
     }
 
-  protected def getQueries(code: Array[String], comments: Array[String],
-      allTestCases: Seq[TestCase]): Seq[String] = {
+  /**
+   * Parses queries from code lines and returns each query paired with a Boolean indicating
+   * whether it was preceded by a --DEBUG marker.
+   */
+  protected def getQueriesWithDebugFlag(code: Array[String], comments: Array[String],
+      allTestCases: Seq[TestCase]): Seq[(String, Boolean)] = {
     def splitWithSemicolon(seq: Seq[String]) = {
       seq.mkString("\n").split("(?<=[^\\\\]);")
     }
@@ -446,15 +468,23 @@ trait SQLQueryTestHelper extends SQLConfHelper with Logging {
       splitWithSemicolon(allCode.toImmutableArraySeq).toSeq
     }
 
-    // List of SQL queries to run
-    tempQueries.map(_.trim).filter(_ != "")
-      // Fix misplacement when comment is at the end of the query.
-      .map(_.split("\n").filterNot(_.startsWith("--")).mkString("\n")).map(_.trim).filter(_ != "")
+    // Detect --DEBUG markers before stripping comment lines from each query.
+    tempQueries.map(_.trim).filter(_ != "").map { query =>
+      val lines = query.split("\n")
+      val isDebug = lines.exists(_.trim == "--DEBUG")
+      val cleanedQuery = lines.filterNot(_.startsWith("--")).mkString("\n").trim
+      (cleanedQuery, isDebug)
+    }.filter(_._1 != "")
+  }
+
+  protected def getQueries(code: Array[String], comments: Array[String],
+      allTestCases: Seq[TestCase]): Seq[String] = {
+    getQueriesWithDebugFlag(code, comments, allTestCases).map(_._1)
   }
 
   protected def getSparkSettings(comments: Array[String]): Array[(String, String)] = {
     val settingLines = comments.filter(_.startsWith("--SET ")).map(_.substring(6))
-    settingLines.flatMap(_.split(",").map { kv =>
+    settingLines.flatMap(_.split(",(?=\\s*[^,=]+\\s*=)").map { kv =>
       val (conf, value) = kv.span(_ != '=')
       conf.trim -> value.substring(1).trim
     })

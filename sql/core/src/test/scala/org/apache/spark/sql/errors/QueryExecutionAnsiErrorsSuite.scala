@@ -19,7 +19,6 @@ package org.apache.spark.sql.errors
 import org.apache.spark._
 import org.apache.spark.SparkBuildInfo
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
-import org.apache.spark.sql.QueryTest
 import org.apache.spark.sql.catalyst.expressions.{CaseWhen, Cast, CheckOverflowInTableInsert, ExpressionProxy, Literal, SubExprEvaluationRuntime}
 import org.apache.spark.sql.catalyst.plans.logical.OneRowRelation
 import org.apache.spark.sql.classic.SparkSession
@@ -29,8 +28,8 @@ import org.apache.spark.sql.test.{SharedSparkSession, TestSparkSession}
 import org.apache.spark.sql.types.ByteType
 
 // Test suite for all the execution errors that requires enable ANSI SQL mode.
-class QueryExecutionAnsiErrorsSuite extends QueryTest
-  with SharedSparkSession {
+class QueryExecutionAnsiErrorsSuite extends SharedSparkSession
+  with IntervalErrorContextTestUtils {
   import testImplicits._
 
   override def sparkConf: SparkConf = super.sparkConf.set(SQLConf.ANSI_ENABLED.key, "true")
@@ -117,6 +116,48 @@ class QueryExecutionAnsiErrorsSuite extends QueryTest
       context = ExpectedContext(fragment = "interval 1 day / 0", start = 7, stop = 24))
   }
 
+  test("SPARK-61352: an interval division error keeps its query context") {
+    // Without whole-stage codegen the projection is built on the executor from a deserialized
+    // copy of the expression. `SimplifyCasts` replaces a cast or a `try_cast` to the type of the
+    // division with the division, which takes the context of the cast, as the other ANSI
+    // expressions do.
+    def withSameTypeCasts(expr: String, dataType: String): Seq[String] =
+      Seq(expr, s"CAST($expr AS $dataType)", s"try_cast($expr AS $dataType)")
+    Seq("true", "false").foreach { wholeStage =>
+      withSQLConf(SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> wholeStage) {
+        Seq(
+          (withSameTypeCasts(ymDivide, "INTERVAL YEAR TO MONTH"),
+            "INTERVAL_ARITHMETIC_OVERFLOW.WITH_SUGGESTION", "22015",
+            Map("functionName" -> "`try_divide`")),
+          (withSameTypeCasts(dtDivide, "INTERVAL DAY TO SECOND"),
+            "INTERVAL_DIVIDED_BY_ZERO", "22012", Map.empty[String, String])
+        ).foreach { case (queries, condition, sqlState, parameters) =>
+          queries.foreach { query =>
+            checkError(
+              exception = intercept[SparkArithmeticException] {
+                sql(s"SELECT $query FROM range(1)").collect()
+              },
+              condition = condition,
+              sqlState = sqlState,
+              parameters = parameters,
+              context = expectedContext(query, query))
+          }
+        }
+        // The Column API gives the division a `DataFrameQueryContext`.
+        checkError(
+          exception = intercept[SparkArithmeticException] {
+            spark.range(1).select(expr("CAST(id + 1 AS INTERVAL DAY)") / $"id".cast("int"))
+              .collect()
+          },
+          condition = "INTERVAL_DIVIDED_BY_ZERO",
+          sqlState = "22012",
+          parameters = Map.empty[String, String],
+          context = ExpectedContext(
+            fragment = "div", callSitePattern = getCurrentClassCallSitePattern))
+      }
+    }
+  }
+
   test("INVALID_FRACTION_OF_SECOND: in the function make_timestamp") {
     checkError(
       exception = intercept[SparkDateTimeException] {
@@ -127,6 +168,23 @@ class QueryExecutionAnsiErrorsSuite extends QueryTest
       parameters = Map(
         "secAndMicros" -> "60.1"
       ))
+  }
+
+  test("SPARK-49642: DATETIME_FIELD_OUT_OF_BOUNDS does not suggest ANSI config") {
+    checkError(
+      exception = intercept[SparkDateTimeException] {
+        sql("select make_date(2000, 13, 1)").collect()
+      },
+      condition = "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION",
+      sqlState = "22023",
+      parameters = Map("rangeMessage" -> "Invalid value for MonthOfYear (valid values 1 - 12): 13"))
+    // Ensure message does not contain the removed ANSI bypass suggestion
+    val e = intercept[SparkDateTimeException] {
+      sql("select make_date(2000, 1, 33)").collect()
+    }
+    assert(e.getCondition === "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION")
+    assert(!e.getMessage.contains("spark.sql.ansi.enabled"))
+    assert(!e.getMessage.contains("to \"false\" to bypass"))
   }
 
   test("NUMERIC_VALUE_OUT_OF_RANGE: cast string to decimal") {
@@ -180,6 +238,14 @@ class QueryExecutionAnsiErrorsSuite extends QueryTest
       context = ExpectedContext(
         fragment = "apply",
         callSitePattern = getCurrentClassCallSitePattern))
+
+    checkError(
+      exception = intercept[SparkArrayIndexOutOfBoundsException] {
+        sql("select array(id, 2, 3)[5] from range(1)").collect()
+      },
+      condition = "INVALID_ARRAY_INDEX",
+      parameters = Map("indexValue" -> "5", "arraySize" -> "3"),
+      context = ExpectedContext(fragment = "array(id, 2, 3)[5]", start = 7, stop = 24))
   }
 
   test("INVALID_ARRAY_INDEX_IN_ELEMENT_AT: element_at from array") {

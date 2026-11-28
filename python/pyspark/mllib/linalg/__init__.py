@@ -23,25 +23,25 @@ object from MLlib or pass SciPy `scipy.sparse` column vectors if
 SciPy is available in their environment.
 """
 
-import sys
 import array
 import struct
+import sys
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
-    cast,
     Dict,
     Generic,
     Iterable,
     List,
     Optional,
-    overload,
     Sequence,
     Tuple,
     Type,
     TypeVar,
-    TYPE_CHECKING,
     Union,
+    cast,
+    overload,
 )
 
 import numpy as np
@@ -49,19 +49,21 @@ import numpy as np
 from pyspark import since
 from pyspark.ml import linalg as newlinalg
 from pyspark.sql.types import (
-    UserDefinedType,
-    StructField,
-    StructType,
     ArrayType,
+    BooleanType,
+    ByteType,
+    DataTypeSingleton,
     DoubleType,
     IntegerType,
-    ByteType,
-    BooleanType,
+    StructField,
+    StructType,
+    UserDefinedType,
 )
 
 if TYPE_CHECKING:
-    from pyspark.mllib._typing import VectorLike, NormType
     from numpy.typing import ArrayLike
+
+    from pyspark.mllib._typing import NormType, VectorLike
 
 
 QT = TypeVar("QT")
@@ -167,7 +169,7 @@ def _double_to_long_bits(value: float) -> int:
     return struct.unpack("Q", struct.pack("d", value))[0]
 
 
-class VectorUDT(UserDefinedType):
+class VectorUDT(UserDefinedType, metaclass=DataTypeSingleton):
     """
     SQL user-defined type (UDT) for Vector.
     """
@@ -207,9 +209,9 @@ class VectorUDT(UserDefinedType):
     def deserialize(
         self, datum: Tuple[int, Optional[int], Optional[List[int]], List[float]]
     ) -> "Vector":
-        assert (
-            len(datum) == 4
-        ), "VectorUDT.deserialize given row with length %d but requires 4" % len(datum)
+        assert len(datum) == 4, (
+            "VectorUDT.deserialize given row with length %d but requires 4" % len(datum)
+        )
         tpe = datum[0]
         if tpe == 0:
             return SparseVector(cast(int, datum[1]), cast(List[int], datum[2]), datum[3])
@@ -222,7 +224,7 @@ class VectorUDT(UserDefinedType):
         return "vector"
 
 
-class MatrixUDT(UserDefinedType):
+class MatrixUDT(UserDefinedType, metaclass=DataTypeSingleton):
     """
     SQL user-defined type (UDT) for Matrix.
     """
@@ -275,9 +277,9 @@ class MatrixUDT(UserDefinedType):
         self,
         datum: Tuple[int, int, int, Optional[List[int]], Optional[List[int]], List[float], bool],
     ) -> "Matrix":
-        assert (
-            len(datum) == 7
-        ), "MatrixUDT.deserialize given row with length %d but requires 7" % len(datum)
+        assert len(datum) == 7, (
+            "MatrixUDT.deserialize given row with length %d but requires 7" % len(datum)
+        )
         tpe = datum[0]
         if tpe == 0:
             return SparseMatrix(
@@ -441,7 +443,7 @@ class DenseVector(Vector):
             ...
         AssertionError: dimension mismatch
         """
-        if type(other) == np.ndarray:
+        if isinstance(other, np.ndarray):
             if other.ndim > 1:
                 assert len(self) == other.shape[0], "dimension mismatch"
             return np.dot(self.array, other)
@@ -526,12 +528,10 @@ class DenseVector(Vector):
         return self.array
 
     @overload
-    def __getitem__(self, item: int) -> np.float64:
-        ...
+    def __getitem__(self, item: int) -> np.float64: ...
 
     @overload
-    def __getitem__(self, item: slice) -> np.ndarray:
-        ...
+    def __getitem__(self, item: slice) -> np.ndarray: ...
 
     def __getitem__(self, item: Union[int, slice]) -> Union[np.float64, np.ndarray]:
         return self.array[item]
@@ -606,24 +606,19 @@ class SparseVector(Vector):
     """
 
     @overload
-    def __init__(self, size: int, __indices: bytes, __values: bytes):
-        ...
+    def __init__(self, size: int, __indices: bytes, __values: bytes): ...
 
     @overload
-    def __init__(self, size: int, *args: Tuple[int, float]):
-        ...
+    def __init__(self, size: int, *args: Tuple[int, float]): ...
 
     @overload
-    def __init__(self, size: int, __indices: Iterable[int], __values: Iterable[float]):
-        ...
+    def __init__(self, size: int, __indices: Iterable[int], __values: Iterable[float]): ...
 
     @overload
-    def __init__(self, size: int, __pairs: Iterable[Tuple[int, float]]):
-        ...
+    def __init__(self, size: int, __pairs: Iterable[Tuple[int, float]]): ...
 
     @overload
-    def __init__(self, size: int, __map: Dict[int, float]):
-        ...
+    def __init__(self, size: int, __map: Dict[int, float]): ...
 
     def __init__(
         self,
@@ -661,7 +656,7 @@ class SparseVector(Vector):
         assert 1 <= len(args) <= 2, "must pass either 2 or 3 arguments"
         if len(args) == 1:
             pairs = args[0]
-            if type(pairs) == dict:
+            if isinstance(pairs, dict):
                 pairs = pairs.items()
             pairs = cast(Iterable[Tuple[int, float]], sorted(pairs))
             self.indices = np.array([p[0] for p in pairs], dtype=np.int32)
@@ -986,7 +981,6 @@ class SparseVector(Vector):
 
 
 class Vectors:
-
     """
     Factory methods for working with vectors.
 
@@ -1000,28 +994,23 @@ class Vectors:
 
     @staticmethod
     @overload
-    def sparse(size: int, __indices: bytes, __values: bytes) -> SparseVector:
-        ...
+    def sparse(size: int, __indices: bytes, __values: bytes) -> SparseVector: ...
 
     @staticmethod
     @overload
-    def sparse(size: int, *args: Tuple[int, float]) -> SparseVector:
-        ...
+    def sparse(size: int, *args: Tuple[int, float]) -> SparseVector: ...
 
     @staticmethod
     @overload
-    def sparse(size: int, __indices: Iterable[int], __values: Iterable[float]) -> SparseVector:
-        ...
+    def sparse(size: int, __indices: Iterable[int], __values: Iterable[float]) -> SparseVector: ...
 
     @staticmethod
     @overload
-    def sparse(size: int, __pairs: Iterable[Tuple[int, float]]) -> SparseVector:
-        ...
+    def sparse(size: int, __pairs: Iterable[Tuple[int, float]]) -> SparseVector: ...
 
     @staticmethod
     @overload
-    def sparse(size: int, __map: Dict[int, float]) -> SparseVector:
-        ...
+    def sparse(size: int, __map: Dict[int, float]) -> SparseVector: ...
 
     @staticmethod
     def sparse(
@@ -1056,18 +1045,15 @@ class Vectors:
 
     @overload
     @staticmethod
-    def dense(*elements: float) -> DenseVector:
-        ...
+    def dense(*elements: float) -> DenseVector: ...
 
     @overload
     @staticmethod
-    def dense(__arr: bytes) -> DenseVector:
-        ...
+    def dense(__arr: bytes) -> DenseVector: ...
 
     @overload
     @staticmethod
-    def dense(__arr: Iterable[float]) -> DenseVector:
-        ...
+    def dense(__arr: Iterable[float]) -> DenseVector: ...
 
     @staticmethod
     def dense(*elements: Union[float, bytes, np.ndarray, Iterable[float]]) -> DenseVector:
@@ -1638,6 +1624,7 @@ class QRDecomposition(Generic[QT, RT]):
 
 def _test() -> None:
     import doctest
+
     import numpy
 
     try:
@@ -1645,7 +1632,7 @@ def _test() -> None:
         numpy.set_printoptions(legacy="1.13")
     except TypeError:
         pass
-    (failure_count, test_count) = doctest.testmod(optionflags=doctest.ELLIPSIS)
+    failure_count, test_count = doctest.testmod(optionflags=doctest.ELLIPSIS)
     if failure_count:
         sys.exit(-1)
 

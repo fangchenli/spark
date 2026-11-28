@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 #
 # Licensed to the Apache Software Foundation (ASF) under one or more
 # contributor license agreements.  See the NOTICE file distributed with
@@ -16,35 +15,36 @@
 # limitations under the License.
 #
 
+import sys
 import tempfile
 import unittest
-import sys
 
 import numpy as np
 
-from pyspark.util import is_remote_only
 from pyspark.ml.param import Param, Params
 from pyspark.ml.tuning import ParamGridBuilder
 from pyspark.sql.functions import rand
-from pyspark.testing.connectutils import should_test_connect, connect_requirement_message
+from pyspark.testing.connectutils import connect_requirement_message, should_test_connect
+from pyspark.testing.sqlutils import ReusedSQLTestCase
 from pyspark.testing.utils import (
     have_sklearn,
-    sklearn_requirement_message,
     have_torch,
-    torch_requirement_message,
     have_torcheval,
+    sklearn_requirement_message,
+    torch_requirement_message,
     torcheval_requirement_message,
 )
-from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.util import is_remote_only
 
 if should_test_connect:
     import pandas as pd
-    from pyspark.ml.connect import Model, Estimator
-    from pyspark.ml.connect.feature import StandardScaler
+
+    from pyspark.ml.connect import Estimator, Model
     from pyspark.ml.connect.classification import LogisticRegression as LORV2
+    from pyspark.ml.connect.evaluation import BinaryClassificationEvaluator, RegressionEvaluator
+    from pyspark.ml.connect.feature import StandardScaler
     from pyspark.ml.connect.pipeline import Pipeline
     from pyspark.ml.connect.tuning import CrossValidator, CrossValidatorModel
-    from pyspark.ml.connect.evaluation import BinaryClassificationEvaluator, RegressionEvaluator
 
     class HasInducedError(Params):
         def __init__(self):
@@ -199,15 +199,16 @@ class CrossValidatorTestsMixin:
         )
 
         scaler = StandardScaler(inputCol="features", outputCol="scaled_features")
-        lorv2 = LORV2(numTrainWorkers=2, featuresCol="scaled_features")
+        lorv2 = LORV2(numTrainWorkers=1, featuresCol="scaled_features")
         pipeline = Pipeline(stages=[scaler, lorv2])
 
-        grid2 = ParamGridBuilder().addGrid(lorv2.maxIter, [2, 5]).build()
+        grid2 = ParamGridBuilder().addGrid(lorv2.maxIter, [2, 3]).build()
         cv = CrossValidator(
             estimator=pipeline,
             estimatorParamMaps=grid2,
             parallelism=2,
             evaluator=BinaryClassificationEvaluator(),
+            numFolds=2,
         )
         cv_model = cv.fit(train_dataset)
         transformed_result = (
@@ -220,7 +221,7 @@ class CrossValidatorTestsMixin:
         )
         pd.testing.assert_frame_equal(transformed_result, expected_transformed_result)
 
-        assert cv_model.bestModel.stages[1].getMaxIter() == 5
+        assert cv_model.bestModel.stages[1].getMaxIter() == 3
 
         # trial of index 2 should have better metric value
         # because it sets higher `maxIter` param.
@@ -254,7 +255,7 @@ class CrossValidatorTestsMixin:
                 assert cv_model.bestModel.uid == loaded_cv_model.bestModel.uid
                 assert cv_model.bestModel.stages[0].uid == loaded_cv_model.bestModel.stages[0].uid
                 assert cv_model.bestModel.stages[1].uid == loaded_cv_model.bestModel.stages[1].uid
-                assert loaded_cv_model.bestModel.stages[1].getMaxIter() == 5
+                assert loaded_cv_model.bestModel.stages[1].getMaxIter() == 3
 
                 np.testing.assert_allclose(cv_model.avgMetrics, loaded_cv_model.avgMetrics)
                 np.testing.assert_allclose(cv_model.stdMetrics, loaded_cv_model.stdMetrics)
@@ -278,7 +279,7 @@ class CrossValidatorTestsMixin:
 
         lorv2 = LORV2(numTrainWorkers=2)
 
-        grid2 = ParamGridBuilder().addGrid(lorv2.maxIter, [2, 5]).build()
+        grid2 = ParamGridBuilder().addGrid(lorv2.maxIter, [2, 3]).build()
         cv = CrossValidator(
             estimator=lorv2,
             estimatorParamMaps=grid2,

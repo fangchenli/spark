@@ -23,7 +23,9 @@ import org.apache.hadoop.conf.Configuration
 
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.execution.datasources.v2.state.metadata.StateMetadataPartitionReader
-import org.apache.spark.sql.execution.streaming.checkpointing.{CommitLog, CommitMetadata}
+import org.apache.spark.sql.execution.streaming.checkpointing.{
+  CommitLog, CommitMetadata, OffsetMap, OffsetSeq, OffsetSeqBase, OffsetSeqLog,
+  OffsetSeqMetadata, OffsetSeqMetadataV2}
 import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryCheckpointMetadata}
 import org.apache.spark.sql.internal.SQLConf
@@ -108,6 +110,38 @@ class OfflineStateRepartitionSuite extends StreamTest
     )
   }
 
+  Seq(1, 2).foreach { offsetLogVersion =>
+    test(s"Missing shuffle partitions metadata is not a repartition batch " +
+      s"(offset log v$offsetLogVersion)") {
+      def assertNotRepartitionBatch(
+          previousConf: Map[String, String],
+          currentConf: Map[String, String]): Unit = {
+        withTempDir { dir =>
+          val offsetLog = new OffsetSeqLog(spark, s"${dir.getAbsolutePath}/offsets")
+
+          def makeOffset(conf: Map[String, String]): OffsetSeqBase = {
+            if (offsetLogVersion == 1) {
+              OffsetSeq(Seq.empty, Some(OffsetSeqMetadata(conf = conf)))
+            } else {
+              OffsetMap(Map.empty, OffsetSeqMetadataV2(conf = conf))
+            }
+          }
+
+          assert(offsetLog.add(0, makeOffset(previousConf)))
+          assert(offsetLog.add(1, makeOffset(currentConf)))
+          assert(!isRepartitionBatch(1, offsetLog))
+        }
+      }
+
+      val shufflePartitionsKey = SQLConf.SHUFFLE_PARTITIONS.key
+      val configuredPartitions = Map(shufflePartitionsKey -> "3")
+
+      assertNotRepartitionBatch(Map.empty, Map.empty)
+      assertNotRepartitionBatch(configuredPartitions, Map.empty)
+      assertNotRepartitionBatch(Map.empty, configuredPartitions)
+    }
+  }
+
   Seq(1, 2).foreach { ckptVersion =>
     def testWithCheckpointId(testName: String)(testFun: => Unit): Unit = {
       test(s"$testName (enableCkptId = ${ckptVersion >= 2})") {
@@ -125,7 +159,7 @@ class OfflineStateRepartitionSuite extends StreamTest
         val batchId = runSimpleStreamQuery(originalPartitions, dir.getAbsolutePath, input)
         val checkpointMetadata = new StreamingQueryCheckpointMetadata(spark, dir.getAbsolutePath)
         // Shouldn't be seen as a repartition batch
-        assert(!isRepartitionBatch(batchId, checkpointMetadata.offsetLog, dir.getAbsolutePath))
+        assert(!isRepartitionBatch(batchId, checkpointMetadata.offsetLog))
 
         // Trying to repartition to the same number should fail
         val ex = intercept[StateRepartitionShufflePartitionsAlreadyMatchError] {
@@ -314,7 +348,7 @@ object OfflineStateRepartitionTestUtils {
       spark: SparkSession,
       baseBatchId: Option[Long] = None): Unit = {
     // Should be seen as a repartition batch
-    assert(isRepartitionBatch(batchId, checkpointMetadata.offsetLog, checkpointLocation))
+    assert(isRepartitionBatch(batchId, checkpointMetadata.offsetLog))
 
     // When failed batches are skipped, then repartition can be based
     // on an older batch and not batchId - 1.

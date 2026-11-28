@@ -43,7 +43,7 @@ import org.apache.spark.sql.catalyst.plans.logical.{AppendData, InsertIntoDir, I
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.streaming.{StreamingRelationV2, StreamingSourceIdentifyingName, Unassigned}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
-import org.apache.spark.sql.catalyst.util.{GeneratedColumn, IdentityColumn, PushableExpression, ResolveDefaultColumns}
+import org.apache.spark.sql.catalyst.util.PushableExpression
 import org.apache.spark.sql.classic.{SparkSession, Strategy}
 import org.apache.spark.sql.connector.catalog.{SupportsRead, V1Table}
 import org.apache.spark.sql.connector.catalog.TableCapability._
@@ -143,28 +143,15 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     case CreateTable(tableDesc, mode, None) if DDLUtils.isDatasourceTable(tableDesc) =>
-      ResolveDefaultColumns.validateTableProviderForDefaultValue(
-        tableDesc.schema, tableDesc.provider, "CREATE TABLE", false)
-
-      if (GeneratedColumn.hasGeneratedColumns(tableDesc.schema)) {
-        throw QueryCompilationErrors.unsupportedTableOperationError(
-          tableDesc.identifier, "generated columns")
-      }
-
-      if (IdentityColumn.hasIdentityColumns(tableDesc.schema)) {
-        throw QueryCompilationErrors.unsupportedTableOperationError(
-          tableDesc.identifier, "identity columns")
-      }
-
-      CreateDataSourceTableCommand(tableDesc, ignoreIfExists = mode == SaveMode.Ignore)
+      CreateTableHelper.createDataSourceTableCommand(tableDesc, mode)
 
     case CreateTable(tableDesc, mode, Some(query))
         if query.resolved && DDLUtils.isDatasourceTable(tableDesc) =>
       CreateDataSourceTableAsSelectCommand(tableDesc, mode, query, query.output.map(_.name))
 
     case InsertIntoStatement(l @ LogicalRelationWithTable(_: InsertableRelation, _),
-        parts, _, query, overwrite, false, _, _)
-        if parts.isEmpty =>
+        parts, _, query, overwrite, false, _, replaceCriteriaOpt, _)
+        if parts.isEmpty && replaceCriteriaOpt.isEmpty =>
       InsertIntoDataSourceCommand(l, query, overwrite)
 
     case InsertIntoDir(_, storage, provider, query, overwrite)
@@ -176,8 +163,8 @@ object DataSourceAnalysis extends Rule[LogicalPlan] {
       InsertIntoDataSourceDirCommand(storage, provider.get, query, overwrite)
 
     case i @ InsertIntoStatement(l @ LogicalRelationWithTable(t: HadoopFsRelation, table),
-        parts, _, query, overwrite, _, _, _)
-        if query.resolved =>
+        parts, _, query, overwrite, _, _, replaceCriteriaOpt, _)
+        if query.resolved && replaceCriteriaOpt.isEmpty =>
       // If the InsertIntoTable command is for a partitioned HadoopFsRelation and
       // the user has specified static partitions, we add a Project operator on top of the query
       // to include those constant column values in the query result.
@@ -298,31 +285,29 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     extraOptions: CaseInsensitiveStringMap,
     sourceIdentifyingName: StreamingSourceIdentifyingName
   ): StreamingRelation = {
-    // Set the source identifying name on the CatalogTable so it propagates to StreamingRelation
-    val tableWithSourceName = table.copy(
-      streamingSourceIdentifyingName = Some(sourceIdentifyingName))
-    val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, tableWithSourceName)
+    val dsOptions = DataSourceUtils.generateDatasourceOptions(extraOptions, table)
     val dataSource = DataSource(
       SparkSession.active,
-      className = tableWithSourceName.provider.get,
-      userSpecifiedSchema = Some(tableWithSourceName.schema),
+      className = table.provider.get,
+      userSpecifiedSchema = Some(table.schema),
       options = dsOptions,
-      catalogTable = Some(tableWithSourceName))
+      catalogTable = Some(table),
+      userSpecifiedStreamingSourceName = sourceIdentifyingName.toUserProvided)
     StreamingRelation(dataSource)
   }
 
 
   override def apply(plan: LogicalPlan): LogicalPlan = plan resolveOperators {
     case i @ InsertIntoStatement(UnresolvedCatalogRelation(tableMeta, options, false),
-        _, _, _, _, _, _, _) if DDLUtils.isDatasourceTable(tableMeta) =>
+        _, _, _, _, _, _, _, _) if DDLUtils.isDatasourceTable(tableMeta) =>
       i.copy(table = readDataSourceTable(tableMeta, options))
 
     case i @ InsertIntoStatement(UnresolvedCatalogRelation(tableMeta, _, false),
-        _, _, _, _, _, _, _) =>
+        _, _, _, _, _, _, _, _) =>
       i.copy(table = DDLUtils.readHiveTable(tableMeta))
 
     case append @ AppendData(
-        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _) if !append.isByName =>
+        ExtractV2Table(V1Table(table: CatalogTable)), _, _, _, _, _, _) if !append.isByName =>
       InsertIntoStatement(UnresolvedCatalogRelation(table),
         table.partitionColumnNames.map(name => name -> None).toMap,
         Seq.empty, append.query, false, append.isByName)
@@ -344,29 +329,23 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
     // to preserve the source identifying name. With resolveOperators (bottom-up), the child
     // is processed first but doesn't match the case above due to the !isStreaming guard,
     // so the NamedStreamingRelation case here can match.
-    // We set the sourceIdentifyingName on the CatalogTable so it propagates to StreamingRelation.
-    case NamedStreamingRelation(u: UnresolvedCatalogRelation, sourceIdentifyingName) =>
-      val tableWithSourceName = u.tableMeta.copy(
-        streamingSourceIdentifyingName = Some(sourceIdentifyingName))
-      resolveUnresolvedCatalogRelation(u.copy(tableMeta = tableWithSourceName))
+    // We pass the sourceIdentifyingName directly to getStreamingRelation.
+    case named @ NamedStreamingRelation(u: UnresolvedCatalogRelation, sourceIdentifyingName) =>
+      named.copy(child = getStreamingRelation(u.tableMeta, u.options, sourceIdentifyingName))
 
     // Handle NamedStreamingRelation wrapping SubqueryAlias(UnresolvedCatalogRelation)
     // - this happens when resolving streaming tables from catalogs where the table lookup
     // creates a SubqueryAlias wrapper around the UnresolvedCatalogRelation.
-    case NamedStreamingRelation(
+    case named @ NamedStreamingRelation(
         SubqueryAlias(alias, u: UnresolvedCatalogRelation), sourceIdentifyingName) =>
-      val tableWithSourceName = u.tableMeta.copy(
-        streamingSourceIdentifyingName = Some(sourceIdentifyingName))
-      val resolved = resolveUnresolvedCatalogRelation(u.copy(tableMeta = tableWithSourceName))
-      SubqueryAlias(alias, resolved)
+      val resolved = getStreamingRelation(u.tableMeta, u.options, sourceIdentifyingName)
+      named.copy(child = SubqueryAlias(alias, resolved))
 
     // Fallback for streaming UnresolvedCatalogRelation that is NOT wrapped in
     // NamedStreamingRelation (e.g., from .readStream.table() API path).
-    // The sourceIdentifyingName defaults to Unassigned via
-    // tableMeta.streamingSourceIdentifyingName.getOrElse(Unassigned)
-    // in resolveUnresolvedCatalogRelation.
+    // The sourceIdentifyingName defaults to Unassigned.
     case u: UnresolvedCatalogRelation if u.isStreaming =>
-      resolveUnresolvedCatalogRelation(u)
+      getStreamingRelation(u.tableMeta, u.options, Unassigned)
 
     case s @ StreamingRelationV2(
         _, _, table, extraOptions, _, _, _,
@@ -392,11 +371,11 @@ class FindDataSourceTable(sparkSession: SparkSession) extends Rule[LogicalPlan] 
       case UnresolvedCatalogRelation(tableMeta, _, false) =>
         DDLUtils.readHiveTable(tableMeta)
 
-      // For streaming, the sourceIdentifyingName is read from
-      // tableMeta.streamingSourceIdentifyingName which was set by the caller.
+      // For streaming, the sourceIdentifyingName defaults to Unassigned.
+      // Callers that have a specific sourceIdentifyingName should call
+      // getStreamingRelation directly instead of this method.
       case UnresolvedCatalogRelation(tableMeta, extraOptions, true) =>
-        val sourceIdentifyingName = tableMeta.streamingSourceIdentifyingName.getOrElse(Unassigned)
-        getStreamingRelation(tableMeta, extraOptions, sourceIdentifyingName)
+        getStreamingRelation(tableMeta, extraOptions, Unassigned)
     }
   }
 }
@@ -581,10 +560,13 @@ object DataSourceStrategy
   protected[sql] def normalizeExprs(
       exprs: Seq[Expression],
       attributes: Seq[Attribute]): Seq[Expression] = {
+    if (exprs.isEmpty) return exprs
+
+    val attributeMap = AttributeMap(attributes.reverse.map(a => a -> a.name))
     exprs.map { e =>
       e transform {
         case a: AttributeReference =>
-          a.withName(attributes.find(_.semanticEquals(a)).getOrElse(a).name)
+          a.withName(attributeMap.getOrElse(a, a.name))
       }
     }
   }
@@ -874,6 +856,106 @@ object DataSourceStrategy
     }
 
     sortOrders.flatMap(translateSortOrder)
+  }
+
+  /**
+   * Expands struct equality predicates into additional field-level equality predicates
+   * suitable for data source pushdown. The original predicates are preserved (not replaced)
+   * so they serve as post-scan correctness filters.
+   *
+   * For `struct_col = struct_literal` or `struct_col <=> struct_literal`, generates:
+   *   GetStructField(struct_col, i) = literal_field_i
+   * for each non-null leaf field in the struct literal. Fields whose literal value is null
+   * are NOT decomposed because pushing `field = null` would incorrectly filter out rows
+   * (SQL `= null` is always false/null). Skipping null-valued fields is sound: the pushed
+   * predicates form a weaker (superset) filter, and the original struct predicate retained
+   * post-scan guarantees exact correctness.
+   *
+   * @param filters The original filter expressions.
+   * @param conf The active SQLConf.
+   * @return original filters ++ decomposed field-level equality filters.
+   */
+  protected[sql] def expandStructPredicatesForPushdown(
+      filters: Seq[Expression],
+      conf: SQLConf): Seq[Expression] = {
+    if (!conf.structPredicateDecomposeEnabled) {
+      return filters
+    }
+    val maxFields = conf.structPredicateDecomposeMaxFields
+    val additional = mutable.ArrayBuffer.empty[Expression]
+    filters.foreach {
+      case expressions.EqualTo(left, right) =>
+        decomposeStructEquality(left, right, maxFields).foreach(additional ++= _)
+      case expressions.EqualNullSafe(left, right) =>
+        decomposeStructEquality(left, right, maxFields).foreach(additional ++= _)
+      case _ =>
+    }
+    if (additional.isEmpty) filters else filters ++ additional
+  }
+
+  /**
+   * For a struct equality (either `=` or `<=>`), decomposes into field-level `EqualTo`
+   * predicates for non-null literal fields. Returns None if the predicate is not
+   * decomposable (not a struct equality against a foldable literal, or exceeds maxFields).
+   */
+  private def decomposeStructEquality(
+      left: Expression,
+      right: Expression,
+      maxFields: Int): Option[Seq[Expression]] = {
+    val (col, lit) = (left, right) match {
+      case (l, r) if r.foldable && r.dataType.isInstanceOf[StructType] &&
+        l.dataType.isInstanceOf[StructType] => (l, r)
+      case (l, r) if l.foldable && l.dataType.isInstanceOf[StructType] &&
+        r.dataType.isInstanceOf[StructType] => (r, l)
+      case _ => return None
+    }
+    val st = lit.dataType.asInstanceOf[StructType]
+    if (totalLeafFields(st) > maxFields) return None
+    val litValue = lit.eval(EmptyRow)
+    if (litValue == null) return None  // whole struct is null, nothing to push
+    val litRow = litValue.asInstanceOf[InternalRow]
+    val fieldPreds = extractFieldPredicates(col, litRow, st)
+    if (fieldPreds.isEmpty) None else Some(fieldPreds)
+  }
+
+  /**
+   * Recursively extracts field-level EqualTo predicates for all leaf (non-struct) fields
+   * whose literal value is non-null.
+   */
+  private def extractFieldPredicates(
+      col: Expression,
+      litRow: InternalRow,
+      st: StructType): Seq[Expression] = {
+    val buf = mutable.ArrayBuffer.empty[Expression]
+    st.fields.indices.foreach { i =>
+      val field = st.fields(i)
+      val fieldExpr = GetStructField(col, i)
+      field.dataType match {
+        case nested: StructType =>
+          if (!litRow.isNullAt(i)) {
+            val nestedRow = litRow.getStruct(i, nested.length)
+            buf ++= extractFieldPredicates(fieldExpr, nestedRow, nested)
+          }
+          // if litRow.isNullAt(i), skip entire nested struct (sound over-approximation)
+        case dt =>
+          if (!litRow.isNullAt(i)) {
+            val litVal = litRow.get(i, dt)
+            buf += expressions.EqualTo(fieldExpr, Literal(litVal, dt))
+          }
+          // null-valued field: do NOT push `field = null` (unsound)
+      }
+    }
+    buf.toSeq
+  }
+
+  /** Counts total leaf (non-struct) fields recursively. */
+  private def totalLeafFields(st: StructType): Int = {
+    st.fields.iterator.map { f =>
+      f.dataType match {
+        case s: StructType => totalLeafFields(s)
+        case _ => 1
+      }
+    }.sum
   }
 
   /**

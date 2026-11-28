@@ -22,7 +22,7 @@ import java.time.Duration
 
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.execution.datasources.v2.state.{StateDataSourceTestBase, StateSourceOptions, StreamStreamJoinTestUtils}
-import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorsUtils
+import org.apache.spark.sql.execution.streaming.operators.stateful.{StatefulOperatorsUtils, StreamingAggregationStateManager}
 import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.timers.TimerStateUtils
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamingQueryCheckpointMetadata}
 import org.apache.spark.sql.execution.streaming.utils.StreamingUtils
@@ -32,12 +32,14 @@ import org.apache.spark.sql.streaming.{InputEvent, ListStateTTLProcessor, MapInp
 import org.apache.spark.sql.streaming.util.{StreamManualClock, TTLProcessorUtils}
 import org.apache.spark.sql.streaming.util.{EventTimeTimerProcessor, MultiStateVarProcessor, MultiStateVarProcessorTestUtils, TimerTestUtils}
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.tags.SlowSQLTest
 
 /**
  * Test suite for StatePartitionAllColumnFamiliesWriter.
  * Tests the writer's ability to correctly write raw bytes read from
  * StatePartitionAllColumnFamiliesReader to a state store without loading previous versions.
  */
+@SlowSQLTest
 class StatePartitionAllColumnFamiliesWriterSuite extends StateDataSourceTestBase {
   import testImplicits._
 
@@ -83,24 +85,29 @@ class StatePartitionAllColumnFamiliesWriterSuite extends StateDataSourceTestBase
     val lastBatch = targetCheckpointMetadata.commitLog.getLatestBatchId().get
     val targetOffsetSeq = targetCheckpointMetadata.offsetLog.get(lastBatch).get
     val writeBatchId = lastBatch + 1
-    targetCheckpointMetadata.offsetLog.add(writeBatchId, targetOffsetSeq)
+    // Wrap the offset/commit-log writes and StateRewriter.run() (which writes state files
+    // and metadata into the target checkpoint) so they bypass write protection on the
+    // target temp dir. Subsequent state-data-source reads stay protected.
+    withWritableCheckpoint {
+      targetCheckpointMetadata.offsetLog.add(writeBatchId, targetOffsetSeq)
 
-    val rewriter = new StateRewriter(
-      spark,
-      readBatchId,
-      writeBatchId,
-      targetCpLocation,
-      hadoopConf,
-      readResolvedCheckpointLocation = Some(sourceCpLocation),
-      transformFunc = None,
-      writeCheckpointMetadata = Some(targetCheckpointMetadata)
-    )
-    val checkpointInfos = rewriter.run()
+      val rewriter = new StateRewriter(
+        spark,
+        readBatchId,
+        writeBatchId,
+        targetCpLocation,
+        hadoopConf,
+        readResolvedCheckpointLocation = Some(sourceCpLocation),
+        transformFunc = None,
+        writeCheckpointMetadata = Some(targetCheckpointMetadata)
+      )
+      val checkpointInfos = rewriter.run()
 
-    // Commit to commitLog with checkpoint IDs
-    val latestCommit = targetCheckpointMetadata.commitLog.get(lastBatch).get
-    val commitMetadata = latestCommit.copy(stateUniqueIds = checkpointInfos)
-    targetCheckpointMetadata.commitLog.add(writeBatchId, commitMetadata)
+      // Commit to commitLog with checkpoint IDs
+      val latestCommit = targetCheckpointMetadata.commitLog.get(lastBatch).get
+      val commitMetadata = latestCommit.withStateUniqueIds(checkpointInfos)
+      targetCheckpointMetadata.commitLog.add(writeBatchId, commitMetadata)
+    }
     val versionToCheck = writeBatchId + 1
 
     storeToColumnFamilies.foreach { case (storeName, columnFamilies) =>
@@ -801,7 +808,7 @@ class StatePartitionAllColumnFamiliesWriterSuite extends StateDataSourceTestBase
       testRoundTripForAggrStateVersion(2)
     }
 
-    Seq(1, 2).foreach { version =>
+    StreamingAggregationStateManager.supportedVersions.foreach { version =>
       testWithChangelogConfig(s"SPARK-54420: composite key aggregation state ver $version") {
         testCompositeKeyRoundTripForStateVersion(version)
       }
@@ -996,67 +1003,4 @@ class StatePartitionAllColumnFamiliesWriterSuite extends StateDataSourceTestBase
     }
   }
 
-  test("SPARK-54411: Non-JoinV3 operator requires default column family in schema") {
-    withTempDir { targetDir =>
-      // Create a checkpoint with proper structure
-      val inputData = MemoryStream[String]
-      val query = inputData.toDS()
-        .groupByKey(x => x)
-        .transformWithState(new MultiStateVarProcessor(),
-          TimeMode.None(),
-          OutputMode.Update())
-      testStream(query)(
-        StartStream(checkpointLocation = targetDir.getAbsolutePath),
-        AddData(inputData, "a"),
-        ProcessAllAvailable(),
-        StopStream
-      )
-
-      val hadoopConf = spark.sessionState.newHadoopConf()
-      val targetCpLocation = StreamingUtils.resolvedCheckpointLocation(
-        hadoopConf, targetDir.getAbsolutePath)
-      val targetCheckpointMetadata = new StreamingQueryCheckpointMetadata(
-        spark, targetCpLocation)
-      val lastBatch = targetCheckpointMetadata.commitLog.getLatestBatchId().get
-      val currentBatchId = lastBatch + 1
-
-      val storeConf = StateStoreConf(spark.sessionState.conf)
-
-      // Create column family map WITHOUT default column family
-      val schemas = MultiStateVarProcessorTestUtils.getSchemasWithMetadata()
-      val columnFamilyToSchemaMap = schemas
-        .view
-        .filterKeys(_ != StateStore.DEFAULT_COL_FAMILY_NAME)
-        .map { case (cfName, metadata) =>
-          cfName -> createColFamilyInfo(
-            metadata.keySchema,
-            metadata.valueSchema,
-            metadata.encoderSpec,
-            cfName,
-            metadata.useMultipleValuePerKey)
-        }.toMap
-
-      // This SHOULD throw - non-JoinV3 requires default column family
-      val e = intercept[AssertionError] {
-        new StatePartitionAllColumnFamiliesWriter(
-          storeConf,
-          hadoopConf,
-          0, // partitionId
-          targetCpLocation,
-          0, // operatorId
-          StateStoreId.DEFAULT_STORE_NAME,
-          currentBatchId,
-          columnFamilyToSchemaMap,
-          StatefulOperatorsUtils.TRANSFORM_WITH_STATE_EXEC_OP_NAME,
-          None,
-          new SQLConf
-        )
-      }
-
-      // Verify error message
-      assert(e.getMessage.contains(
-        "Please provide the schema of 'default' column family in StateStoreColFamilySchema"))
-      assert(e.getMessage.contains("transformWithState"))
-    }
-  }
 }

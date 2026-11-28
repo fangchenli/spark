@@ -21,8 +21,8 @@ import pandas as pd
 from pandas.api.types import CategoricalDtype
 
 from pyspark import pandas as ps
-from pyspark.testing.pandasutils import PandasOnSparkTestCase
 from pyspark.pandas.tests.data_type_ops.testing_utils import OpsTestBase
+from pyspark.testing.pandasutils import PandasOnSparkTestCase
 
 
 class DatetimeOpsTestsMixin:
@@ -178,7 +178,7 @@ class DatetimeOpsTestsMixin:
         self.assertRaises(TypeError, lambda: False | self.psser)
 
     def test_from_to_pandas(self):
-        data = pd.date_range("1994-1-31 10:30:15", periods=3, freq="M")
+        data = pd.date_range("1994-1-31 10:30:15", periods=3, freq="ME")
         pser = pd.Series(data)
         psser = ps.Series(data)
         self.assert_eq(pser, psser._to_pandas())

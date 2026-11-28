@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.jdbc
 
-import java.sql.{Date, DriverManager, Timestamp}
+import java.sql.{Date, DriverManager, SQLException, Timestamp}
 import java.time.{Instant, LocalDate}
 import java.util.Properties
 
@@ -26,7 +26,7 @@ import scala.jdk.CollectionConverters._
 
 import org.scalatest.BeforeAndAfter
 
-import org.apache.spark.SparkException
+import org.apache.spark.SparkRuntimeException
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskEnd}
 import org.apache.spark.sql.{AnalysisException, DataFrame, Row, SaveMode}
 import org.apache.spark.sql.catalyst.parser.ParseException
@@ -570,10 +570,20 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
   }
 
   test("SPARK-19726: INSERT null to a NOT NULL column") {
-    val e = intercept[SparkException] {
-      sql("INSERT INTO PEOPLE1 values (null, null)")
-    }.getMessage
-    assert(e.contains("NULL not allowed for column \"NAME\""))
+    val e = intercept[SparkRuntimeException] {
+      sql("INSERT INTO PEOPLE1 values (null, 1)")
+    }
+    checkError(
+      exception = e,
+      condition = "FAILED_JDBC.WRITE",
+      sqlState = Some("HV000"),
+      parameters = Map(
+        "url" -> JDBCOptions.redactUrl(url1, SQLConf.get.stringRedactionPattern),
+        "tableName" -> "TEST.PEOPLE1"))
+    assert(e.getCause.isInstanceOf[SQLException])
+    val cause = e.getCause.asInstanceOf[SQLException]
+    assert(cause.getSQLState == "23502")
+    assert(cause.getMessage.contains("NULL not allowed for column \"NAME\""))
   }
 
   ignore("SPARK-23856 Spark jdbc setQueryTimeout option") {
@@ -584,14 +594,21 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
     // checks the timeout of an entire batch in a driver side. So, the test below fails because
     // this test suite depends on the h2 JDBC driver and the JDBC write path internally
     // uses `executeBatch`.
-    val errMsg = intercept[SparkException] {
+    val error = intercept[SparkRuntimeException] {
       spark.range(10000000L).selectExpr("id AS k", "id AS v").coalesce(1).write
         .mode(SaveMode.Overwrite)
         .option("queryTimeout", 1)
         .option("batchsize", Int.MaxValue)
         .jdbc(url1, "TEST.TIMEOUTTEST", properties)
-    }.getMessage
-    assert(errMsg.contains("Statement was canceled or the session timed out"))
+    }
+    checkError(
+      exception = error,
+      condition = "FAILED_JDBC.WRITE",
+      sqlState = Some("HV000"),
+      parameters = Map(
+        "url" -> JDBCOptions.redactUrl(url1, SQLConf.get.stringRedactionPattern),
+        "tableName" -> "TEST.TIMEOUTTEST"))
+    assert(error.getCause.getMessage.contains("Statement was canceled or the session timed out"))
   }
 
   test("metrics") {
@@ -696,5 +713,48 @@ class JDBCWriteSuite extends SharedSparkSession with BeforeAndAfter {
     // -8 hour difference since Instant was GMT and Timestamp is America/Los_Angeles
     assert(rows(0).getAs[java.sql.Timestamp](1)
       === java.sql.Timestamp.valueOf("2020-02-02 04:13:14.56789"))
+  }
+
+  test("SPARK-57460: JDBC nanosecond timestamp write round-trip") {
+    withSQLConf(SQLConf.TIMESTAMP_NANOS_TYPES_ENABLED.key -> "true") {
+      Seq(7, 8, 9).foreach { precision =>
+        // TIMESTAMP_NTZ(p): write a LocalDateTime, read it back as a nanos NTZ column.
+        val ntzTable = "TEST.NANOS_NTZ"
+        val ldt = java.time.LocalDateTime.of(2020, 2, 2, 4, 13, 14, 123456789)
+        val ntzSchema = new StructType().add("t", TimestampNTZNanosType(precision))
+        val ntzDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(ldt))), ntzSchema)
+        ntzDf.write.mode(SaveMode.Overwrite).jdbc(url, ntzTable, new Properties())
+        val ntzReadBack = spark.read
+          .option("preferTimestampNanos", "true")
+          .option("preferTimestampNTZ", "true")
+          .jdbc(url, ntzTable, new Properties())
+        assert(ntzReadBack.schema.fields(0).dataType === TimestampNTZNanosType(precision))
+        val expectedNtz = precision match {
+          case 7 => java.time.LocalDateTime.of(2020, 2, 2, 4, 13, 14, 123456700)
+          case 8 => java.time.LocalDateTime.of(2020, 2, 2, 4, 13, 14, 123456780)
+          case 9 => ldt
+        }
+        assert(ntzReadBack.collect()(0).getAs[java.time.LocalDateTime](0) === expectedNtz)
+
+        // TIMESTAMP_LTZ(p): write an Instant, read it back as a nanos LTZ column.
+        val ltzTable = "TEST.NANOS_LTZ"
+        val instant = java.time.Instant.parse("2020-02-02T12:13:14.123456789Z")
+        val ltzSchema = new StructType().add("t", TimestampLTZNanosType(precision))
+        val ltzDf = spark.createDataFrame(
+          spark.sparkContext.parallelize(Seq(Row(instant))), ltzSchema)
+        ltzDf.write.mode(SaveMode.Overwrite).jdbc(url, ltzTable, new Properties())
+        val ltzReadBack = spark.read
+          .option("preferTimestampNanos", "true")
+          .jdbc(url, ltzTable, new Properties())
+        assert(ltzReadBack.schema.fields(0).dataType === TimestampLTZNanosType(precision))
+        val expectedLtz = precision match {
+          case 7 => java.time.Instant.parse("2020-02-02T12:13:14.123456700Z")
+          case 8 => java.time.Instant.parse("2020-02-02T12:13:14.123456780Z")
+          case 9 => instant
+        }
+        assert(ltzReadBack.collect()(0).getAs[java.time.Instant](0) === expectedLtz)
+      }
+    }
   }
 }

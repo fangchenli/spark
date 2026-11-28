@@ -86,14 +86,14 @@ object Encoders {
    *
    * @since 4.0.0
    */
-  def CHAR(length: Int): Encoder[java.lang.String] = CharEncoder(length)
+  def CHAR(length: Int): Encoder[java.lang.String] = CharEncoder(CharType(length))
 
   /**
    * An encoder for nullable varchar type.
    *
    * @since 4.0.0
    */
-  def VARCHAR(length: Int): Encoder[java.lang.String] = VarcharEncoder(length)
+  def VARCHAR(length: Int): Encoder[java.lang.String] = VarcharEncoder(VarcharType(length))
 
   /**
    * An encoder for nullable string type.
@@ -153,7 +153,7 @@ object Encoders {
    *
    * @since 4.1.0
    */
-  def LOCALTIME: Encoder[java.time.LocalTime] = LocalTimeEncoder
+  def LOCALTIME: Encoder[java.time.LocalTime] = DEFAULT_LOCAL_TIME_ENCODER
 
   /**
    * An encoder for arrays of bytes.
@@ -177,6 +177,16 @@ object Encoders {
   def GEOGRAPHY(dt: GeographyType): Encoder[Geography] = GeographyEncoder(dt)
 
   /**
+   * An encoder for `org.apache.spark.sql.types.FileRef`, the value of the FILE data type. It
+   * serializes to a FILE of unknown mode, which can be written to a FILE EXTERNAL column of an
+   * existing table, for example with `Dataset.writeTo(table).append()` or `INSERT INTO`. A table
+   * created from the Dataset, such as by `saveAsTable`, needs a FILE EXTERNAL column instead.
+   *
+   * @since 4.5.0
+   */
+  def FILE: Encoder[FileRef] = FileRefEncoder()
+
+  /**
    * Creates an encoder that serializes instances of the `java.time.Duration` class to the
    * internal representation of nullable Catalyst's DayTimeIntervalType.
    *
@@ -195,7 +205,7 @@ object Encoders {
   /**
    * Creates an encoder for Java Bean of type T.
    *
-   * T must be publicly accessible.
+   * T must be a concrete class (not an interface), and must be publicly accessible.
    *
    * supported types for java bean field:
    *   - primitive types: boolean, int, double, etc.

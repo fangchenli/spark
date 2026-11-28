@@ -21,12 +21,12 @@ import tempfile
 import unittest
 from io import StringIO
 
-from pyspark import SparkConf, SparkContext, BasicProfiler
-from pyspark.profiler import has_memory_profiler
+from pyspark import BasicProfiler, SparkConf, SparkContext
+from pyspark.errors import PySparkRuntimeError, PythonException
+from pyspark.memory_profiler_ext import has_memory_profiler
 from pyspark.sql import SparkSession
 from pyspark.sql.functions import udf
-from pyspark.errors import PythonException, PySparkRuntimeError
-from pyspark.testing.utils import PySparkTestCase, PySparkErrorTestUtils
+from pyspark.testing.utils import PySparkErrorTestUtils, PySparkTestCase
 
 
 class ProfilerTests(PySparkTestCase):
@@ -153,8 +153,7 @@ class ProfilerTests2(unittest.TestCase, PySparkErrorTestUtils):
         try:
             self.assertRaisesRegex(
                 PythonException,
-                "Install the 'memory_profiler' library in the cluster to enable memory "
-                "profiling",
+                "Install the 'memory_profiler' library in the cluster to enable memory profiling",
                 lambda: spark.range(10).select(plus_one("id")).collect(),
             )
         finally:

@@ -15,28 +15,34 @@
 # limitations under the License.
 #
 
-from decimal import Decimal
 import datetime
+import logging
 import os
-import platform
 import shutil
 import tempfile
-import unittest
-import logging
 import time
+import unittest
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Iterator, Optional
 
 from pyspark.errors import (
-    PySparkAttributeError,
-    PythonException,
-    PySparkTypeError,
     AnalysisException,
-    PySparkPicklingError,
     IllegalArgumentException,
+    PySparkAttributeError,
+    PySparkNotImplementedError,
+    PySparkPicklingError,
+    PySparkTypeError,
+    PythonException,
 )
-from pyspark.util import PythonEvalType
+from pyspark.logger import PySparkLogger
 from pyspark.sql.functions import (
+    AnalyzeArgument,
+    AnalyzeResult,
+    OrderingColumn,
+    PartitioningColumn,
+    SelectedColumn,
+    SkipRestOfInputTableException,
     array,
     col,
     create_map,
@@ -44,16 +50,11 @@ from pyspark.sql.functions import (
     named_struct,
     udf,
     udtf,
-    AnalyzeArgument,
-    AnalyzeResult,
-    OrderingColumn,
-    PartitioningColumn,
-    SelectedColumn,
-    SkipRestOfInputTableException,
 )
 from pyspark.sql.types import (
     ArrayType,
     BooleanType,
+    CharType,
     DataType,
     IntegerType,
     LongType,
@@ -65,17 +66,17 @@ from pyspark.sql.types import (
     StructType,
     VariantVal,
 )
-from pyspark.logger import PySparkLogger
+from pyspark.sql.utils import is_remote
 from pyspark.testing import assertDataFrameEqual, assertSchemaEqual
 from pyspark.testing.objects import ExamplePoint, ExamplePointUDT
-from pyspark.testing.sqlutils import (
+from pyspark.testing.sqlutils import ReusedSQLTestCase
+from pyspark.testing.utils import (
     have_pandas,
     have_pyarrow,
     pandas_requirement_message,
     pyarrow_requirement_message,
-    ReusedSQLTestCase,
 )
-from pyspark.util import is_remote_only
+from pyspark.util import PythonEvalType, is_remote_only
 
 
 class BaseUDTFTestsMixin:
@@ -87,10 +88,64 @@ class BaseUDTFTestsMixin:
         func = udtf(TestUDTF, returnType="c1: string, c2: string")
         assertDataFrameEqual(func(), [Row(c1="hello", c2="world")])
 
+    def test_udtf_char_varchar_return_type(self):
+        class TestUDTF:
+            def eval(self):
+                yield ("a",)
+
+        schema = StructType([StructField("c", CharType(3))])
+        with self.assertRaises(PySparkNotImplementedError) as pe:
+            udtf(TestUDTF, returnType=schema)()
+        self.check_error(
+            exception=pe.exception,
+            errorClass="CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON",
+            messageParameters={
+                "feature": "Python UDTF return types",
+                "data_type": schema.simpleString(),
+            },
+        )
+
+    def test_udtf_char_varchar_return_type_ddl(self):
+        class TestUDTF:
+            def eval(self):
+                yield ("a",)
+
+        def invoke():
+            return udtf(TestUDTF, returnType="c: char(3)")()
+
+        if is_remote():
+            with self.assertRaises(AnalysisException) as pe:
+                invoke().collect()
+            self.assertEqual(pe.exception.getCondition(), "CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON")
+        else:
+            with self.assertRaises(PySparkNotImplementedError) as pe:
+                invoke()
+            self.check_error(
+                exception=pe.exception,
+                errorClass="CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON",
+                messageParameters={
+                    "feature": "Python UDTF return types",
+                    "data_type": "struct<c:char(3)>",
+                },
+            )
+
+    def test_udtf_char_varchar_analyze_schema(self):
+        class TestUDTF:
+            @staticmethod
+            def analyze(*args):
+                return AnalyzeResult(StructType([StructField("c", CharType(3))]))
+
+            def eval(self, *args):
+                yield ("a",)
+
+        with self.assertRaises(AnalysisException) as pe:
+            udtf(TestUDTF)().collect()
+        self.assertEqual(pe.exception.getCondition(), "CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON")
+
     def test_udtf_yield_single_row_col(self):
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
+                yield (a,)
 
         func = udtf(TestUDTF, returnType="a: int")
         assertDataFrameEqual(func(lit(1)), [Row(a=1)])
@@ -106,8 +161,8 @@ class BaseUDTFTestsMixin:
     def test_udtf_yield_multi_rows(self):
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
-                yield a + 1,
+                yield (a,)
+                yield (a + 1,)
 
         func = udtf(TestUDTF, returnType="a: int")
         assertDataFrameEqual(func(lit(1)), [Row(a=1), Row(a=2)])
@@ -199,8 +254,8 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int")
         class TestUDTF:
             def eval(self):
-                yield 1,
-                yield 2,
+                yield (1,)
+                yield (2,)
 
         assertDataFrameEqual(
             self.spark.range(3, numPartitions=1).lateralJoin(TestUDTF()),
@@ -218,7 +273,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self, i: int):
                 for n in range(i):
-                    yield n,
+                    yield (n,)
 
         assertDataFrameEqual(
             self.spark.range(3, numPartitions=1).lateralJoin(TestUDTF(col("id").outer())),
@@ -275,7 +330,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: struct<b: int, c: int>")
         class TestUDTF:
             def eval(self, a: int):
-                yield (a, a + 1),
+                yield ((a, a + 1),)
 
         assertDataFrameEqual(TestUDTF(lit(1)), [Row(a=Row(b=1, c=2))])
 
@@ -291,7 +346,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType=StructType().add("point", ExamplePointUDT()))
         class TestUDTF:
             def eval(self, x: float, y: float):
-                yield ExamplePoint(x=x * 10, y=y * 10),
+                yield (ExamplePoint(x=x * 10, y=y * 10),)
 
         assertDataFrameEqual(
             TestUDTF(lit(1.0), lit(2.0)), [Row(point=ExamplePoint(x=10.0, y=20.0))]
@@ -332,8 +387,7 @@ class BaseUDTFTestsMixin:
     def test_udtf_with_invalid_return_value_in_terminate(self):
         @udtf(returnType="x: int")
         class TestUDTF:
-            def eval(self, a):
-                ...
+            def eval(self, a): ...
 
             def terminate(self):
                 return 1
@@ -344,8 +398,7 @@ class BaseUDTFTestsMixin:
     def test_udtf_eval_with_no_return(self):
         @udtf(returnType="a: int")
         class TestUDTF:
-            def eval(self, a: int):
-                ...
+            def eval(self, a: int): ...
 
         assertDataFrameEqual(TestUDTF(lit(1)), [])
 
@@ -360,7 +413,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self, a: int):
                 if a > 5:
-                    yield a,
+                    yield (a,)
 
         func = udtf(TestUDTF, returnType="a: int")
         self.spark.udtf.register("test_udtf", func)
@@ -374,7 +427,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self, a: int):
                 if a > 5:
-                    yield a,
+                    yield (a,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -395,8 +448,8 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int")
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
-                yield None,
+                yield (a,)
+                yield (None,)
 
         assertDataFrameEqual(TestUDTF(lit(1)), [Row(a=1), Row(a=None)])
         df = self.spark.createDataFrame([(0, 1), (1, 2)], schema=["a", "b"])
@@ -409,7 +462,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int")
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
+                yield (a,)
 
         assertDataFrameEqual(TestUDTF(lit(None)), [Row(a=None)])
         self.spark.udtf.register("testUDTF", TestUDTF)
@@ -436,11 +489,10 @@ class BaseUDTFTestsMixin:
     def test_udtf_init_with_additional_args(self):
         @udtf(returnType="x int")
         class TestUDTF:
-            def __init__(self, a: int):
-                ...
+            def __init__(self, a: int): ...
 
             def eval(self, a: int):
-                yield a,
+                yield (a,)
 
         with self.assertRaisesRegex(PythonException, r".*constructor has more than one argument.*"):
             TestUDTF(lit(1)).show()
@@ -449,10 +501,9 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x int")
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
+                yield (a,)
 
-            def terminate(self, a: int):
-                ...
+            def terminate(self, a: int): ...
 
         with self.assertRaisesRegex(
             PythonException, r"terminate\(\) missing 1 required positional argument: 'a'"
@@ -464,7 +515,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int, b: int")
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
+                yield (a,)
 
         with self.assertRaisesRegex(PythonException, "UDTF_RETURN_SCHEMA_MISMATCH"):
             TestUDTF(lit(1)).collect()
@@ -482,7 +533,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType=StructType())
         class TestUDTF:
             def eval(self):
-                yield 1,
+                yield (1,)
 
         with self.assertRaisesRegex(PythonException, "UDTF_RETURN_SCHEMA_MISMATCH"):
             TestUDTF().collect()
@@ -570,8 +621,11 @@ class BaseUDTFTestsMixin:
             with open(path, "r") as f:
                 data = f.read()
 
-            # Only cleanup method should be called.
-            self.assertEqual(data, "cleanup")
+            # Only the cleanup method should be called, not terminate. The UDTF may be retried,
+            # so cleanup can run more than once and the file may contain multiple "cleanup"
+            # strings; just check that "cleanup" is present and "terminate" is not.
+            self.assertIn("cleanup", data)
+            self.assertNotIn("terminate", data)
 
     def test_udtf_cleanup_with_exception_in_terminate(self):
         with tempfile.TemporaryDirectory(
@@ -600,7 +654,10 @@ class BaseUDTFTestsMixin:
             with open(path, "r") as f:
                 data = f.read()
 
-            self.assertEqual(data, "cleanup")
+            # The cleanup method should be called even when terminate raises. The UDTF may be
+            # retried, so cleanup can run more than once and the file may contain multiple
+            # "cleanup" strings; just check that "cleanup" is present.
+            self.assertIn("cleanup", data)
 
     def test_init_with_exception(self):
         @udtf(returnType="x: int")
@@ -609,7 +666,7 @@ class BaseUDTFTestsMixin:
                 raise Exception("error")
 
             def eval(self):
-                yield 1,
+                yield (1,)
 
         with self.assertRaisesRegex(
             PythonException,
@@ -665,7 +722,7 @@ class BaseUDTFTestsMixin:
                 yield a, a + 1
 
             def terminate(self):
-                yield 1,
+                yield (1,)
 
         with self.assertRaisesRegex(PythonException, "UDTF_RETURN_SCHEMA_MISMATCH"):
             TestUDTF(lit(1)).show()
@@ -673,7 +730,7 @@ class BaseUDTFTestsMixin:
     def test_udtf_determinism(self):
         class TestUDTF:
             def eval(self, a: int):
-                yield a,
+                yield (a,)
 
         func = udtf(TestUDTF, returnType="x: int")
         # The UDTF is marked as non-deterministic by default.
@@ -686,7 +743,7 @@ class BaseUDTFTestsMixin:
 
         class RandomUDTF:
             def eval(self, a: int):
-                yield a + int(random.random()),
+                yield (a + int(random.random()),)
 
         random_udtf = udtf(RandomUDTF, returnType="x: int")
         assertDataFrameEqual(random_udtf(lit(1)), [Row(x=1)])
@@ -699,7 +756,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: int")
         class TestUDTF:
             def eval(self, a: int):
-                yield 1 if a > 100 else 0,
+                yield (1 if a > 100 else 0,)
 
         assertDataFrameEqual(TestUDTF(rand(0) * 100), [Row(x=0)])
 
@@ -707,7 +764,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="int")
         class TestUDTF:
             def eval(self, a: int):
-                yield a + 1,
+                yield (a + 1,)
 
         with self.assertRaises(PySparkTypeError) as e:
             TestUDTF(lit(1)).collect()
@@ -721,7 +778,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType=MapType(StringType(), IntegerType()))
         class TestUDTF:
             def eval(self, a: int):
-                yield a + 1,
+                yield (a + 1,)
 
         with self.assertRaises(PySparkTypeError) as e:
             TestUDTF(lit(1)).collect()
@@ -739,7 +796,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: string")
         class TestUDTF:
             def eval(self, person):
-                yield f"{person.name}: {person.age}",
+                yield (f"{person.name}: {person.age}",)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
         assertDataFrameEqual(
@@ -751,7 +808,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: string")
         class TestUDTF:
             def eval(self, args):
-                yield str(args),
+                yield (str(args),)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
         self.assertIn(
@@ -763,7 +820,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: string")
         class TestUDTF:
             def eval(self, m):
-                yield str(m),
+                yield (str(m),)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
         assertDataFrameEqual(
@@ -775,7 +832,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: struct<a:int,b:int>")
         class TestUDTF:
             def eval(self, x: int):
-                yield {"a": x, "b": x + 1},
+                yield ({"a": x, "b": x + 1},)
 
         assertDataFrameEqual(TestUDTF(lit(1)), [Row(x=Row(a=1, b=2))])
 
@@ -783,7 +840,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: array<int>")
         class TestUDTF:
             def eval(self, x: int):
-                yield [x, x + 1, x + 2],
+                yield ([x, x + 1, x + 2],)
 
         assertDataFrameEqual(TestUDTF(lit(1)), [Row(x=[1, 2, 3])])
 
@@ -791,7 +848,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="x: map<int,string>")
         class TestUDTF:
             def eval(self, x: int):
-                yield {x: str(x)},
+                yield ({x: str(x)},)
 
         assertDataFrameEqual(TestUDTF(lit(1)), [Row(x={1: "1"})])
 
@@ -921,7 +978,7 @@ class BaseUDTFTestsMixin:
     def test_numeric_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
+                yield (1,)
 
         for i, (ret_type, expected) in enumerate(
             [
@@ -955,7 +1012,7 @@ class BaseUDTFTestsMixin:
     def test_numeric_string_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield "1",
+                yield ("1",)
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=None)]),
@@ -981,7 +1038,7 @@ class BaseUDTFTestsMixin:
     def test_string_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield "hello",
+                yield ("hello",)
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=None)]),
@@ -1007,7 +1064,7 @@ class BaseUDTFTestsMixin:
     def test_array_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield [0, 1.1, 2],
+                yield ([0, 1.1, 2],)
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=None)]),
@@ -1037,7 +1094,7 @@ class BaseUDTFTestsMixin:
     def test_map_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield {"a": 0, "b": 1.1, "c": 2},
+                yield ({"a": 0, "b": 1.1, "c": 2},)
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=None)]),
@@ -1067,7 +1124,7 @@ class BaseUDTFTestsMixin:
     def test_struct_output_type_casting_dict(self):
         class TestUDTF:
             def eval(self):
-                yield {"a": 0, "b": 1.1, "c": 2},
+                yield ({"a": 0, "b": 1.1, "c": 2},)
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=None)]),
@@ -1100,7 +1157,7 @@ class BaseUDTFTestsMixin:
     def check_struct_output_type_casting_row(self, error_type):
         class TestUDTF:
             def eval(self):
-                yield Row(a=0, b=1.1, c=2),
+                yield (Row(a=0, b=1.1, c=2),)
 
         err = ("PickleException", error_type)
 
@@ -1135,8 +1192,8 @@ class BaseUDTFTestsMixin:
     def test_inconsistent_output_types(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
-                yield [1, 2],
+                yield (1,)
+                yield ([1, 2],)
 
         for ret_type, expected in [
             ("x: int", [Row(x=1), Row(x=None)]),
@@ -1179,8 +1236,7 @@ class BaseUDTFTestsMixin:
             },
         )
 
-        class TestUDTF:
-            ...
+        class TestUDTF: ...
 
         with self.assertRaises(PySparkTypeError) as e:
             self.spark.udtf.register("test_udtf", TestUDTF)
@@ -1202,7 +1258,7 @@ class BaseUDTFTestsMixin:
             class TestUDTF:
                 def eval(self):
                     file_obj
-                    yield 1,
+                    yield (1,)
 
             with self.assertRaisesRegex(PySparkPicklingError, "UDTF_SERIALIZATION_ERROR"):
                 TestUDTF().collect()
@@ -1214,7 +1270,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self):
                 df.collect()
-                yield 1,
+                yield (1,)
 
         with self.assertRaisesRegex(PySparkPicklingError, "UDTF_SERIALIZATION_ERROR"):
             TestUDTF().collect()
@@ -1238,7 +1294,7 @@ class BaseUDTFTestsMixin:
 
             @udtf(returnType="a: int")
             def test_udtf(a: int):
-                yield a,
+                yield (a,)
 
         self.check_error(
             exception=e.exception,
@@ -1276,7 +1332,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self, row: Row):
                 if row["id"] > 5:
-                    yield row["id"],
+                    yield (row["id"],)
 
         func = udtf(TestUDTF, returnType="a: int")
         return func
@@ -1387,7 +1443,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self, i: int, row: Row):
                 if row["id"] > i:
-                    yield row["id"],
+                    yield (row["id"],)
 
         func = udtf(TestUDTF, returnType="a: int")
         self.spark.udtf.register("test_udtf", func)
@@ -1411,7 +1467,7 @@ class BaseUDTFTestsMixin:
         class TestUDTF:
             def eval(self, i: int, row: Row):
                 if row["id"] > i:
-                    yield row["id"],
+                    yield (row["id"],)
 
         func = udtf(TestUDTF, returnType="a: int")
         self.spark.udtf.register("test_udtf", func)
@@ -1441,16 +1497,14 @@ class BaseUDTFTestsMixin:
         func = self.udtf_for_table_argument()
         self.spark.udtf.register("test_udtf", func)
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 SELECT * FROM test_udtf(TABLE (
                   WITH t AS (
                     SELECT id FROM range(0, 8)
                   )
                   SELECT * FROM t
                 ))
-                """
-            ),
+                """),
             [Row(a=6), Row(a=7)],
         )
 
@@ -1458,26 +1512,22 @@ class BaseUDTFTestsMixin:
         func = self.udtf_for_table_argument()
         self.spark.udtf.register("test_udtf", func)
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 WITH t AS (
                   SELECT id FROM range(0, 8)
                 )
                 SELECT * FROM test_udtf(TABLE (SELECT id FROM t))
-                """
-            ),
+                """),
             [Row(a=6), Row(a=7)],
         )
 
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 WITH t AS (
                   SELECT id FROM range(0, 8)
                 )
                 SELECT * FROM test_udtf(TABLE (t))
-                """
-            ),
+                """),
             [Row(a=6), Row(a=7)],
         )
 
@@ -1487,13 +1537,11 @@ class BaseUDTFTestsMixin:
         func = self.udtf_for_table_argument()
         self.spark.udtf.register("test_udtf", func)
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 SELECT * FROM
                   range(0, 8) AS t,
                   LATERAL test_udtf(TABLE (t))
-                """
-            ),
+                """),
             [Row(a=6), Row(a=7)],
         )
 
@@ -1545,7 +1593,7 @@ class BaseUDTFTestsMixin:
 
             def eval(self, x: int):
                 """Evaluate the input row."""
-                yield x + 1,
+                yield (x + 1,)
 
             def terminate(self):
                 """Terminate the UDTF."""
@@ -1586,7 +1634,7 @@ class BaseUDTFTestsMixin:
                 return AnalyzeResult(StructType().add("a", a.dataType))
 
             def eval(self, a):
-                yield a,
+                yield (a,)
 
         func = udtf(TestUDTF)
         self.spark.udtf.register("test_udtf", func)
@@ -1741,7 +1789,7 @@ class BaseUDTFTestsMixin:
 
             def eval(self, a: Row):
                 if a["id"] > 5:
-                    yield a["id"],
+                    yield (a["id"],)
 
         func = udtf(TestUDTF)
         self.spark.udtf.register("test_udtf", func)
@@ -1830,18 +1878,17 @@ class BaseUDTFTestsMixin:
                 "SELECT * FROM test_udtf(0, TABLE (SELECT id FROM range(0, 4)))"
             ).collect()
 
-        with self.sql_conf(
-            {"spark.sql.tvf.allowMultipleTableArguments.enabled": True}
-        ), self.assertRaisesRegex(
-            AnalysisException, "The first argument must be a scalar integer between 1 and 10"
+        with (
+            self.sql_conf({"spark.sql.tvf.allowMultipleTableArguments.enabled": True}),
+            self.assertRaisesRegex(
+                AnalysisException, "The first argument must be a scalar integer between 1 and 10"
+            ),
         ):
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 SELECT * FROM test_udtf(
                   TABLE (SELECT id FROM range(0, 1)),
                   TABLE (SELECT id FROM range(0, 4)))
-                """
-            ).collect()
+                """).collect()
 
         with self.assertRaisesRegex(
             AnalysisException, "The second argument must be a table argument"
@@ -1859,7 +1906,7 @@ class BaseUDTFTestsMixin:
 
             def eval(self, row: Row):
                 assert "value" not in row
-                yield row["id"],
+                yield (row["id"],)
 
         df = self.spark.createDataFrame([(1, "a"), (2, "b"), (3, "c")], ["id", "value"])
         assertDataFrameEqual(
@@ -2008,6 +2055,25 @@ class BaseUDTFTestsMixin:
         with self.assertRaisesRegex(AnalysisException, "Failed to analyze."):
             func().collect()
 
+    def test_udtf_analyze_traceback_with_locals(self):
+        with self.sql_conf({"spark.sql.execution.pyspark.udf.tracebackWithLocals.enabled": True}):
+
+            class TestUDTF:
+                @staticmethod
+                def analyze() -> AnalyzeResult:
+                    local_marker = 1
+                    if local_marker:
+                        raise ValueError("boom")
+                    return AnalyzeResult(StructType().add("x", StringType()))
+
+                def eval(self):
+                    yield ("x",)
+
+            func = udtf(TestUDTF)
+
+            with self.assertRaisesRegex(AnalysisException, "local_marker = 1"):
+                func().collect()
+
     def test_udtf_with_analyze_null_literal(self):
         class TestUDTF:
             @staticmethod
@@ -2015,7 +2081,7 @@ class BaseUDTFTestsMixin:
                 return AnalyzeResult(StructType().add("a", a.dataType))
 
             def eval(self, a):
-                yield a,
+                yield (a,)
 
         func = udtf(TestUDTF)
 
@@ -2078,11 +2144,11 @@ class BaseUDTFTestsMixin:
 
             def eval(self, a):
                 assert colname.value == "col1"
-                yield a,
+                yield (a,)
 
             def terminate(self):
                 assert colname.value == "col1"
-                yield 100,
+                yield (100,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -2103,11 +2169,11 @@ class BaseUDTFTestsMixin:
 
             def eval(self, a):
                 test_accum.add(10)
-                yield a,
+                yield (a,)
 
             def terminate(self):
                 test_accum.add(100)
-                yield 100,
+                yield (100,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -2142,11 +2208,11 @@ class BaseUDTFTestsMixin:
 
                 def eval(self, a):
                     assert TestUDTF.call_my_func() == "col1"
-                    yield a,
+                    yield (a,)
 
                 def terminate(self):
                     assert TestUDTF.call_my_func() == "col1"
-                    yield 100,
+                    yield (100,)
 
             test_udtf = udtf(TestUDTF)
             self.spark.udtf.register("test_udtf", test_udtf)
@@ -2182,11 +2248,11 @@ class BaseUDTFTestsMixin:
 
                 def eval(self, a):
                     assert TestUDTF.call_my_func() == "col1"
-                    yield a,
+                    yield (a,)
 
                 def terminate(self):
                     assert TestUDTF.call_my_func() == "col1"
-                    yield 100,
+                    yield (100,)
 
             test_udtf = udtf(TestUDTF)
             self.spark.udtf.register("test_udtf", test_udtf)
@@ -2232,11 +2298,11 @@ class BaseUDTFTestsMixin:
 
                 def eval(self, a):
                     assert TestUDTF.read_my_archive() == "col1"
-                    yield a,
+                    yield (a,)
 
                 def terminate(self):
                     assert TestUDTF.read_my_archive() == "col1"
-                    yield 100,
+                    yield (100,)
 
             test_udtf = udtf(TestUDTF)
             self.spark.udtf.register("test_udtf", test_udtf)
@@ -2276,11 +2342,11 @@ class BaseUDTFTestsMixin:
 
                 def eval(self, a):
                     assert TestUDTF.read_my_file() == "col1"
-                    yield a,
+                    yield (a,)
 
                 def terminate(self):
                     assert TestUDTF.read_my_file() == "col1"
-                    yield 100,
+                    yield (100,)
 
             test_udtf = udtf(TestUDTF)
             self.spark.udtf.register("test_udtf", test_udtf)
@@ -2296,7 +2362,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int")
         class TestUDTF:
             def eval(self, a, b):
-                yield a,
+                yield (a,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -2315,7 +2381,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int")
         class TestUDTF:
             def eval(self, a, b):
-                yield a.id,
+                yield (a.id,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -2334,7 +2400,7 @@ class BaseUDTFTestsMixin:
         @udtf(returnType="a: int")
         class TestUDTF:
             def eval(self, a, b):
-                yield a,
+                yield (a,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -2475,7 +2541,7 @@ class BaseUDTFTestsMixin:
                 return AnalyzeResult(StructType().add("a", a.dataType))
 
             def eval(self, a, b):
-                yield a,
+                yield (a,)
 
         self.spark.udtf.register("test_udtf", TestUDTF)
 
@@ -2913,7 +2979,7 @@ class BaseUDTFTestsMixin:
                     )
 
                 def eval(self, row: Row):
-                    yield row["id"],
+                    yield (row["id"],)
 
             df = self.spark.createDataFrame([(1,), (None,)], ["id"])
             assertDataFrameEqual(
@@ -2962,15 +3028,13 @@ class BaseUDTFTestsMixin:
         self.spark.udtf.register("test_udtf", TestUDTF)
 
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 WITH t AS (
                   SELECT id FROM range(1, 21)
                 )
                 SELECT total, buffer
                 FROM test_udtf("abc", TABLE(t))
-                """
-            ),
+                """),
             [Row(count=20, buffer="abc")],
         )
 
@@ -2995,15 +3059,13 @@ class BaseUDTFTestsMixin:
         # Run a test case including WITH SINGLE PARTITION on the UDTF call. The
         # SkipRestOfInputTableException stops scanning rows after the fourth input row is consumed.
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 WITH t AS (
                   SELECT id FROM range(1, 21)
                 )
                 SELECT current, total
                 FROM test_udtf(TABLE(t) WITH SINGLE PARTITION ORDER BY id)
-                """
-            ),
+                """),
             [Row(current=4, total=4)],
         )
 
@@ -3011,16 +3073,14 @@ class BaseUDTFTestsMixin:
         # SkipRestOfInputTableException stops scanning rows for each of the two partitions
         # separately.
         assertDataFrameEqual(
-            self.spark.sql(
-                """
+            self.spark.sql("""
                 WITH t AS (
                   SELECT id FROM range(1, 21)
                 )
                 SELECT current, total
                 FROM test_udtf(TABLE(t) PARTITION BY floor(id / 10) ORDER BY id)
                 ORDER BY ALL
-                """
-            ),
+                """),
             [Row(current=4, total=4), Row(current=13, total=4), Row(current=20, total=1)],
         )
 
@@ -3094,9 +3154,14 @@ class BaseUDTFTestsMixin:
             # TODO(SPARK-50284): Replace when an easy Python API to construct Variants is created.
             def eval(self, n):
                 for i in range(n):
-                    yield i, {
-                        "v1": VariantVal(bytes([2, 1, 0, 0, 2, 5, 97 + i]), bytes([1, 1, 0, 1, 97]))
-                    }
+                    yield (
+                        i,
+                        {
+                            "v1": VariantVal(
+                                bytes([2, 1, 0, 0, 2, 5, 97 + i]), bytes([1, 1, 0, 1, 97])
+                            )
+                        },
+                    )
 
         self.spark.udtf.register("test_udtf_struct", TestUDTFStruct)
         res = self.spark.sql("select i, to_json(v.v1) from test_udtf_struct(8)")
@@ -3108,9 +3173,10 @@ class BaseUDTFTestsMixin:
             # TODO(SPARK-50284): Replace when an easy Python API to construct Variants is created.
             def eval(self, n):
                 for i in range(n):
-                    yield i, [
-                        VariantVal(bytes([2, 1, 0, 0, 2, 5, 98 + i]), bytes([1, 1, 0, 1, 97]))
-                    ]
+                    yield (
+                        i,
+                        [VariantVal(bytes([2, 1, 0, 0, 2, 5, 98 + i]), bytes([1, 1, 0, 1, 97]))],
+                    )
 
         self.spark.udtf.register("test_udtf_array", TestUDTFArray)
         res = self.spark.sql("select i, to_json(v[0]) from test_udtf_array(8)")
@@ -3122,24 +3188,27 @@ class BaseUDTFTestsMixin:
             # TODO(SPARK-50284): Replace when an easy Python API to construct Variants is created.
             def eval(self, n):
                 for i in range(n):
-                    yield i, {
-                        "v1": VariantVal(bytes([2, 1, 0, 0, 2, 5, 99 + i]), bytes([1, 1, 0, 1, 97]))
-                    }
+                    yield (
+                        i,
+                        {
+                            "v1": VariantVal(
+                                bytes([2, 1, 0, 0, 2, 5, 99 + i]), bytes([1, 1, 0, 1, 97])
+                            )
+                        },
+                    )
 
         self.spark.udtf.register("test_udtf_struct", TestUDTFStruct)
         res = self.spark.sql("select i, to_json(v['v1']) from test_udtf_struct(8)")
         assertDataFrameEqual(res, [Row(i=n, s=f'{{"a":"{chr(99 + n)}"}}') for n in range(8)])
 
-    @unittest.skipIf(
-        "pypy" in platform.python_implementation().lower(), "cannot run in environment pypy"
-    )
     def test_udtf_segfault(self):
         for enabled, expected in [
             (True, "Segmentation fault"),
             (False, "Consider setting .* for the better Python traceback."),
         ]:
-            with self.subTest(enabled=enabled), self.sql_conf(
-                {"spark.sql.execution.pyspark.udf.faulthandler.enabled": enabled}
+            with (
+                self.subTest(enabled=enabled),
+                self.sql_conf({"spark.sql.execution.pyspark.udf.faulthandler.enabled": enabled}),
             ):
                 with self.subTest(method="eval"):
 
@@ -3147,7 +3216,7 @@ class BaseUDTFTestsMixin:
                         def eval(self):
                             import ctypes
 
-                            yield ctypes.string_at(0),
+                            yield (ctypes.string_at(0),)
 
                     self._check_result_or_exception(
                         TestUDTF, "x: string", expected, err_type=Exception
@@ -3164,7 +3233,7 @@ class BaseUDTFTestsMixin:
                             return AnalyzeResult(StructType().add("x", StringType()))
 
                         def eval(self):
-                            yield "x",
+                            yield ("x",)
 
                     self._check_result_or_exception(
                         TestUDTFWithAnalyze, None, expected, err_type=Exception
@@ -3200,7 +3269,7 @@ class BaseUDTFTestsMixin:
                         return AnalyzeResult(StructType().add("x", StringType()))
 
                     def eval(self):
-                        yield "x",
+                        yield ("x",)
 
                 self._check_result_or_exception(
                     TestUDTFWithAnalyze,
@@ -3430,7 +3499,7 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_udtf_arrow_sql_conf(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
+                yield (1,)
 
         old_value = self.spark.conf.get("spark.sql.execution.pythonUDTF.arrow.enabled")
         try:
@@ -3492,9 +3561,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_numeric_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
+                yield (1,)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=True)]),
@@ -3519,9 +3588,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_numeric_string_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield "1",
+                yield ("1",)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", [Row(x=True)]),
@@ -3548,9 +3617,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_string_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield "hello",
+                yield ("hello",)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3577,9 +3646,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_array_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield [0, 1.1, 2],
+                yield ([0, 1.1, 2],)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3610,9 +3679,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_map_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield {"a": 0, "b": 1.1, "c": 2},
+                yield ({"a": 0, "b": 1.1, "c": 2},)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3642,9 +3711,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_struct_output_type_casting_dict(self):
         class TestUDTF:
             def eval(self):
-                yield {"a": 0, "b": 1.1, "c": 2},
+                yield ({"a": 0, "b": 1.1, "c": 2},)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3673,9 +3742,9 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_struct_output_type_casting_row(self):
         class TestUDTF:
             def eval(self):
-                yield Row(a=0, b=1.1, c=2),
+                yield (Row(a=0, b=1.1, c=2),)
 
-        err = "UDTF_ARROW_TYPE_CAST_ERROR"
+        err = "Exception thrown when converting pandas.Series"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3704,16 +3773,39 @@ class LegacyUDTFArrowTestsMixin(BaseUDTFTestsMixin):
     def test_inconsistent_output_types(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
-                yield [1, 2],
+                yield (1,)
+                yield ([1, 2],)
 
         for ret_type in [
             "x: int",
             "x: array<int>",
         ]:
             with self.subTest(ret_type=ret_type):
-                with self.assertRaisesRegex(PythonException, "UDTF_ARROW_TYPE_CAST_ERROR"):
+                with self.assertRaisesRegex(
+                    PythonException, "Exception thrown when converting pandas.Series"
+                ):
                     udtf(TestUDTF, returnType=ret_type)().collect()
+
+    def test_udtf_lateral_join_with_output_batch_slicing(self):
+        # Each output batch is joined with one input row, so it must not be sliced by the
+        # configs below.
+        @udtf(returnType="x: int")
+        class TestUDTF:
+            def eval(self, n: int):
+                for i in range(5):
+                    yield (n * 10 + i,)
+
+        self.spark.udtf.register("test_udtf_slicing", TestUDTF)
+        expected = [Row(id=n, x=n * 10 + i) for n in range(3) for i in range(5)]
+        for conf in [
+            {"spark.sql.execution.arrow.maxRecordsPerOutputBatch": "3"},
+            {"spark.sql.execution.arrow.maxBytesPerOutputBatch": "3"},
+        ]:
+            with self.subTest(conf=conf), self.sql_conf(conf):
+                df = self.spark.sql(
+                    "SELECT t.id, u.x FROM range(0, 3, 1, 1) t, LATERAL test_udtf_slicing(t.id) u"
+                )
+                assertDataFrameEqual(df, expected)
 
 
 class LegacyUDTFArrowTests(LegacyUDTFArrowTestsMixin, ReusedSQLTestCase):
@@ -3743,9 +3835,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_numeric_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
+                yield (1,)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3770,9 +3862,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_numeric_string_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield "1",
+                yield ("1",)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
 
         for ret_type, expected in [
             ("x: boolean", err),
@@ -3799,9 +3891,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_string_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield "hello",
+                yield ("hello",)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
         for ret_type, expected in [
             ("x: boolean", err),
             ("x: tinyint", err),
@@ -3827,9 +3919,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_array_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield [0, 1.1, 2],
+                yield ([0, 1.1, 2],)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
         for ret_type, expected in [
             ("x: boolean", err),
             ("x: tinyint", err),
@@ -3859,9 +3951,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_map_output_type_casting(self):
         class TestUDTF:
             def eval(self):
-                yield {"a": 0, "b": 1.1, "c": 2},
+                yield ({"a": 0, "b": 1.1, "c": 2},)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
         for ret_type, expected in [
             ("x: boolean", err),
             ("x: tinyint", err),
@@ -3890,9 +3982,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_struct_output_type_casting_dict(self):
         class TestUDTF:
             def eval(self):
-                yield {"a": 0, "b": 1.1, "c": 2},
+                yield ({"a": 0, "b": 1.1, "c": 2},)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
         for ret_type, expected in [
             ("x: boolean", err),
             ("x: tinyint", err),
@@ -3920,9 +4012,9 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_struct_output_type_casting_row(self):
         class TestUDTF:
             def eval(self):
-                yield Row(a=0, b=1.1, c=2),
+                yield (Row(a=0, b=1.1, c=2),)
 
-        err = "UDTF_ARROW_TYPE_CONVERSION_ERROR"
+        err = "UDTF_ARROW_DATA_CONVERSION_ERROR"
         for ret_type, expected in [
             ("x: boolean", err),
             ("x: tinyint", err),
@@ -3950,15 +4042,15 @@ class UDTFArrowTestsMixin(LegacyUDTFArrowTestsMixin):
     def test_inconsistent_output_types(self):
         class TestUDTF:
             def eval(self):
-                yield 1,
-                yield [1, 2],
+                yield (1,)
+                yield ([1, 2],)
 
         for ret_type in [
             "x: int",
             "x: array<int>",
         ]:
             with self.subTest(ret_type=ret_type):
-                with self.assertRaisesRegex(PythonException, "UDTF_ARROW_TYPE_CONVERSION_ERROR"):
+                with self.assertRaisesRegex(PythonException, "UDTF_ARROW_DATA_CONVERSION_ERROR"):
                     udtf(TestUDTF, returnType=ret_type)().collect()
 
     def test_decimal_round(self):

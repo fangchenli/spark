@@ -15,8 +15,10 @@
 # limitations under the License.
 #
 
+import warnings
 from functools import partial
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Iterator,
@@ -26,61 +28,61 @@ from typing import (
     Union,
     cast,
     no_type_check,
-    TYPE_CHECKING,
 )
-import warnings
 
-import pandas as pd
 import numpy as np
-from pandas.api.types import (  # type: ignore[attr-defined]
-    is_list_like,
+import pandas as pd
+from pandas._libs import lib
+from pandas.api.types import (
+    CategoricalDtype,
     is_bool_dtype,
-    is_integer_dtype,
     is_float_dtype,
+    is_hashable,
+    is_integer_dtype,
+    is_list_like,
     is_numeric_dtype,
     is_object_dtype,
 )
-from pandas.core.accessor import CachedAccessor
-from pandas.io.formats.printing import pprint_thing
-from pandas.api.types import CategoricalDtype, is_hashable  # type: ignore[attr-defined]
-from pandas._libs import lib
+from pandas.core.accessor import CachedAccessor  # type: ignore[attr-defined]
+from pandas.io.formats.printing import pprint_thing  # type: ignore[import-not-found]
 
-from pyspark.sql.column import Column
-from pyspark.sql import functions as F
-from pyspark.sql.types import (
-    DayTimeIntervalType,
-    IntegralType,
-    TimestampType,
-    TimestampNTZType,
-)
 from pyspark import pandas as ps  # For running doctests and reference resolution in PyCharm.
+from pyspark.loose_version import LooseVersion
 from pyspark.pandas._typing import Dtype, Label, Name, Scalar
-from pyspark.pandas.config import get_option, option_context
 from pyspark.pandas.base import IndexOpsMixin
+from pyspark.pandas.config import get_option, option_context
 from pyspark.pandas.frame import DataFrame
+from pyspark.pandas.internal import (
+    DEFAULT_SERIES_NAME,
+    SPARK_DEFAULT_INDEX_NAME,
+    SPARK_INDEX_NAME_FORMAT,
+    InternalField,
+    InternalFrame,
+)
 from pyspark.pandas.missing.indexes import MissingPandasLikeIndex
 from pyspark.pandas.series import Series, first_series
 from pyspark.pandas.spark.accessors import SparkIndexMethods
 from pyspark.pandas.utils import (
+    ERROR_MESSAGE_CANNOT_COMBINE,
     is_ansi_mode_enabled,
     is_name_like_tuple,
     is_name_like_value,
+    log_advice,
     name_like_string,
     same_anchor,
     scol_for,
-    verify_temp_column_name,
     validate_bool_kwarg,
     validate_index_loc,
-    ERROR_MESSAGE_CANNOT_COMBINE,
-    log_advice,
+    verify_temp_column_name,
     xor,
 )
-from pyspark.pandas.internal import (
-    InternalField,
-    InternalFrame,
-    DEFAULT_SERIES_NAME,
-    SPARK_DEFAULT_INDEX_NAME,
-    SPARK_INDEX_NAME_FORMAT,
+from pyspark.sql import functions as F
+from pyspark.sql.column import Column
+from pyspark.sql.types import (
+    DayTimeIntervalType,
+    IntegralType,
+    TimestampNTZType,
+    TimestampType,
 )
 
 if TYPE_CHECKING:
@@ -245,9 +247,11 @@ class Index(IndexOpsMixin):
         internal = self._internal.copy(
             index_spark_columns=[scol.alias(SPARK_DEFAULT_INDEX_NAME)],
             index_fields=[
-                field
-                if field is None or field.struct_field is None
-                else field.copy(name=SPARK_DEFAULT_INDEX_NAME)
+                (
+                    field
+                    if field is None or field.struct_field is None
+                    else field.copy(name=SPARK_DEFAULT_INDEX_NAME)
+                )
             ],
             column_labels=[],
             data_spark_columns=[],
@@ -255,9 +259,7 @@ class Index(IndexOpsMixin):
         )
         return DataFrame(internal).index
 
-    spark: "SparkIndexOpsMethods" = CachedAccessor(  # type: ignore[assignment]
-        "spark", SparkIndexMethods
-    )
+    spark: "SparkIndexOpsMethods" = CachedAccessor("spark", SparkIndexMethods)
 
     # This method is used via `DataFrame.info` API internally.
     def _summary(self, name: Optional[str] = None) -> str:
@@ -433,7 +435,7 @@ class Index(IndexOpsMixin):
         """
         if same_anchor(self, other):
             return True
-        elif type(self) == type(other):
+        elif type(self) is type(other):
             if get_option("compute.ops_on_diff_frames"):
                 # TODO: avoid using default index?
                 with option_context("compute.default_index_type", "distributed-sequence"):
@@ -549,7 +551,8 @@ class Index(IndexOpsMixin):
             "It should only be used if the resulting NumPy ndarray is expected to be small."
         )
         result = np.asarray(
-            self._to_internal_pandas()._values, dtype=dtype  # type: ignore[arg-type,attr-defined]
+            self._to_internal_pandas()._values,  # type: ignore[attr-defined]
+            dtype=dtype,  # type: ignore[arg-type]
         )
         if copy:
             result = result.copy()
@@ -566,7 +569,7 @@ class Index(IndexOpsMixin):
         mapper : function, dict, or pd.Series
             Mapping correspondence.
         na_action : {None, 'ignore'}
-            If ‘ignore’, propagate NA values, without passing them to the mapping correspondence.
+            If 'ignore', propagate NA values, without passing them to the mapping correspondence.
 
         Returns
         -------
@@ -870,7 +873,7 @@ class Index(IndexOpsMixin):
         with ps.option_context("compute.default_index_type", "distributed"):
             # The attached index caused by `reset_index` below is used for sorting only,
             # and it will be dropped soon,
-            # so we enforce “distributed” default index type
+            # so we enforce "distributed" default index type
             psser = self.to_series().reset_index(drop=True)
         return Index(psser.drop_duplicates(keep=keep).sort_index())
 
@@ -928,9 +931,7 @@ class Index(IndexOpsMixin):
             else:
 
                 def struct_to_array(scol: Column) -> Column:
-                    field_names = result._internal.spark_type_for(
-                        scol
-                    ).fieldNames()  # type: ignore[attr-defined]
+                    field_names = result._internal.spark_type_for(scol).fieldNames()  # type: ignore[attr-defined]
                     return F.array([scol[field] for field in field_names])
 
                 return result.spark.transform(struct_to_array)
@@ -1261,7 +1262,7 @@ class Index(IndexOpsMixin):
                     " %d is not a valid level number" % (level,)
                 )
             elif level > 0:
-                raise IndexError("Too many levels:" " Index has only 1 level, not %d" % (level + 1))
+                raise IndexError("Too many levels: Index has only 1 level, not %d" % (level + 1))
         elif level != self.name:
             raise KeyError(
                 "Requested level ({}) does not match index name ({})".format(level, self.name)
@@ -1467,7 +1468,7 @@ class Index(IndexOpsMixin):
         >>> (s1.index ^ s2.index)
         Index([1, 5], dtype='int64')
         """
-        if type(self) != type(other):
+        if type(self) is not type(other):
             raise NotImplementedError(
                 "Doesn't support symmetric_difference between Index & MultiIndex for now"
             )
@@ -1847,8 +1848,8 @@ class Index(IndexOpsMixin):
                     ('b', 'y')],
                    )
         """
-        from pyspark.pandas.indexes.multi import MultiIndex
         from pyspark.pandas.indexes.category import CategoricalIndex
+        from pyspark.pandas.indexes.multi import MultiIndex
 
         if isinstance(self, MultiIndex) != isinstance(other, MultiIndex):
             raise NotImplementedError(
@@ -2068,7 +2069,7 @@ class Index(IndexOpsMixin):
         # Check if the `self` and `other` have different index types.
         # 1. `self` is Index, `other` is MultiIndex
         # 2. `self` is MultiIndex, `other` is Index
-        is_index_types_different = isinstance(other, Index) and (type(self) != type(other))
+        is_index_types_different = isinstance(other, Index) and (type(self) is not type(other))
         if is_index_types_different:
             if isinstance(self, MultiIndex):
                 # In case `self` is MultiIndex and `other` is Index,
@@ -2241,7 +2242,7 @@ class Index(IndexOpsMixin):
             raise ValueError("index must be monotonic increasing or decreasing")
 
         result = sdf.toPandas().iloc[0, 0]
-        return result if result is not None else np.nan
+        return result if result is not None else np.nan  # type: ignore[return-value]
 
     def _index_fields_for_union_like(
         self: "Index", other: "Index", func_name: str
@@ -2254,9 +2255,11 @@ class Index(IndexOpsMixin):
             for left, right in zip(self._internal.index_fields, other._internal.index_fields)
         ):
             return [
-                left.copy(nullable=left.nullable or right.nullable)
-                if left.spark_type == right.spark_type
-                else InternalField(dtype=left.dtype)
+                (
+                    left.copy(nullable=left.nullable or right.nullable)
+                    if left.spark_type == right.spark_type
+                    else InternalField(dtype=left.dtype)
+                )
                 for left, right in zip(self._internal.index_fields, other._internal.index_fields)
             ]
         elif any(
@@ -2372,16 +2375,21 @@ class Index(IndexOpsMixin):
         Returns False for string type.
 
         >>> psidx = ps.Index(["A", "B", "C", "D"])
-        >>> psidx.holds_integer()
+        >>> psidx.holds_integer()  # doctest: +SKIP
         False
 
         Returns False for float type.
 
         >>> psidx = ps.Index([1.1, 2.2, 3.3, 4.4])
-        >>> psidx.holds_integer()
+        >>> psidx.holds_integer()  # doctest: +SKIP
         False
         """
-        return isinstance(self.spark.data_type, IntegralType)
+        if LooseVersion(pd.__version__) < "3.0.0":
+            return isinstance(self.spark.data_type, IntegralType)
+        else:
+            raise AttributeError(
+                "The `holds_integer` method is not supported in pandas 3.0.0 and later. "
+            )
 
     def intersection(self, other: Union[DataFrame, Series, "Index", List]) -> "Index":
         """
@@ -2645,12 +2653,14 @@ class Index(IndexOpsMixin):
 
 
 def _test() -> None:
-    import os
     import doctest
+    import os
     import sys
-    from pyspark.sql import SparkSession
-    import pyspark.pandas.indexes.base
+
     from pandas.util.version import Version
+
+    import pyspark.pandas.indexes.base
+    from pyspark.sql import SparkSession
 
     os.chdir(os.environ["SPARK_HOME"])
 
@@ -2667,7 +2677,7 @@ def _test() -> None:
         .appName("pyspark.pandas.indexes.base tests")
         .getOrCreate()
     )
-    (failure_count, test_count) = doctest.testmod(
+    failure_count, test_count = doctest.testmod(
         pyspark.pandas.indexes.base,
         globs=globs,
         optionflags=doctest.ELLIPSIS | doctest.NORMALIZE_WHITESPACE,

@@ -74,7 +74,7 @@ name: Release Apache Spark
 
 on:
   schedule:
-    - cron: '0 7 * * *'
+    - cron: '17 10 1-28/3 * *'
   workflow_dispatch:
     inputs:
       branch:
@@ -96,6 +96,7 @@ jobs:
   release:
     name: Release Apache Spark
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.repository == 'apache/spark' && 180 || 360 }}
     # Allow workflow to run only in the following cases:
     # 1. In the apache/spark repository:
     #    - Only allow dry runs (i.e., both 'branch' and 'release-version' inputs are empty).
@@ -115,15 +116,23 @@ jobs:
       )
     steps:
       - name: Checkout Spark repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: apache/spark
           ref: "${{ inputs.branch }}"
-      - name: Free up disk space
+      - name: Use master branch's base Dockerfile for release
+        # The release Docker image should always use master's base Dockerfile which is actively maintained.
+        # Old branch Dockerfiles may have broken dependencies (expired GPG keys, outdated base images, etc.)
         run: |
-          if [ -f ./dev/free_disk_space ]; then
-            ./dev/free_disk_space
-          fi
+          git fetch origin master --depth=1
+          git checkout origin/master -- dev/create-release/spark-rm/Dockerfile.base
+          echo "Using master branch's Dockerfile.base for building release image"
+      - name: Free up disk space
+        # Always use master's script, which is maintained against the current runner image.
+        # Old branch scripts may fail on newer images (e.g., packages missing from apt sources).
+        run: |
+          git checkout origin/master -- dev/free_disk_space
+          ./dev/free_disk_space
       - name: Release Apache Spark
         env:
           GIT_BRANCH: "${{ inputs.branch }}"
@@ -170,6 +179,7 @@ jobs:
             GPG_PASSPHRASE="not_used"
             ASF_USERNAME="gurwls223"
             ASF_NEXUS_TOKEN="not_used"
+            PYPI_API_TOKEN="not_used"
             export SKIP_TAG=1
             unset RELEASE_VERSION
           else
@@ -177,7 +187,7 @@ jobs:
             export DRYRUN_MODE=0
           fi
 
-          export ASF_PASSWORD GPG_PRIVATE_KEY GPG_PASSPHRASE ASF_USERNAME ASF_NEXUS_TOKEN
+          export ASF_PASSWORD GPG_PRIVATE_KEY GPG_PASSPHRASE ASF_USERNAME ASF_NEXUS_TOKEN PYPI_API_TOKEN
           export GIT_BRANCH="${GIT_BRANCH:-master}"
           [ -n "$RELEASE_VERSION" ] && export RELEASE_VERSION
 
@@ -213,16 +223,41 @@ jobs:
           bash -c "$CMD" &
           RELEASE_PID=$!
 
-          # Tail logs during dry run
+          # Stream Docker build logs to the job console. Wait until each file exists (they appear when each
+          # run_silent starts). If the release script exits early, stop waiting so we do not hang forever on
+          # docker-build.log when the base image build fails.
+          TAIL_PID_BASE=
+          TAIL_PID1=
+
+          BASE_LOG_FILE="$RELEASE_DIR/docker-build-base.log"
+          echo "Waiting for log file: $BASE_LOG_FILE"
+          while [ ! -f "$BASE_LOG_FILE" ]; do
+            if ! kill -0 "$RELEASE_PID" 2>/dev/null; then
+              echo "Release process exited before $BASE_LOG_FILE was created."
+              break
+            fi
+            sleep 3
+          done
+          if [ -f "$BASE_LOG_FILE" ]; then
+            echo "Base log file found. Starting tail."
+            tail -F "$BASE_LOG_FILE" &
+            TAIL_PID_BASE=$!
+          fi
+
           LOG_FILE="$RELEASE_DIR/docker-build.log"
           echo "Waiting for log file: $LOG_FILE"
           while [ ! -f "$LOG_FILE" ]; do
+            if ! kill -0 "$RELEASE_PID" 2>/dev/null; then
+              echo "Release process exited before $LOG_FILE was created."
+              break
+            fi
             sleep 3
           done
-            
-          echo "Log file found. Starting tail."
-          tail -F "$LOG_FILE" &
-          TAIL_PID1=$!
+          if [ -f "$LOG_FILE" ]; then
+            echo "Docker image log file found. Starting tail."
+            tail -F "$LOG_FILE" &
+            TAIL_PID1=$!
+          fi
 
           (
             LOGGED_FILES=()
@@ -241,11 +276,13 @@ jobs:
           TAIL_PID2=$!
 
           wait $RELEASE_PID
-          kill $TAIL_PID1 $TAIL_PID2 || true
+          [ -n "${TAIL_PID_BASE:-}" ] && kill "$TAIL_PID_BASE" 2>/dev/null || true
+          [ -n "${TAIL_PID1:-}" ] && kill "$TAIL_PID1" 2>/dev/null || true
+          kill "$TAIL_PID2" 2>/dev/null || true
 
           # Redact sensitive information in log files
           shopt -s globstar nullglob
-          FILES=("$RELEASE_DIR/docker-build.log" "$OUTPUT_DIR/"*.log)
+          FILES=("$RELEASE_DIR/docker-build-base.log" "$RELEASE_DIR/docker-build.log" "$OUTPUT_DIR/"*.log)
           PATTERNS=("$ASF_USERNAME" "$ASF_PASSWORD" "$GPG_PRIVATE_KEY" "$GPG_PASSPHRASE" "$PYPI_API_TOKEN" "$ASF_NEXUS_TOKEN")
           for file in "${FILES[@]}"; do
             [ -f "$file" ] || continue
@@ -268,21 +305,21 @@ jobs:
 
           # Zip logs/output
           if [ "$DRYRUN_MODE" = "1" ]; then
-            zip logs.zip "$RELEASE_DIR/docker-build.log" "$OUTPUT_DIR/"*.log
+            zip logs.zip "$RELEASE_DIR/docker-build-base.log" "$RELEASE_DIR/docker-build.log" "$OUTPUT_DIR/"*.log
             zip -9 output.zip -r "$OUTPUT_DIR"
           else
-            zip -P "$ASF_PASSWORD" logs.zip "$RELEASE_DIR/docker-build.log" "$OUTPUT_DIR/"*.log
+            zip -P "$ASF_PASSWORD" logs.zip "$RELEASE_DIR/docker-build-base.log" "$RELEASE_DIR/docker-build.log" "$OUTPUT_DIR/"*.log
             zip -9 -P "$ASF_PASSWORD" output.zip -r "$OUTPUT_DIR"
           fi
       - name: Upload logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-logs
           path: logs.zip
       - name: Upload output
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-output
           path: output.zip

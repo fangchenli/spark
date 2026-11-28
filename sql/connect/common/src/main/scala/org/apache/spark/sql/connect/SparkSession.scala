@@ -56,7 +56,7 @@ import org.apache.spark.sql.connect.client.SparkConnectClient.Configuration
 import org.apache.spark.sql.connect.client.arrow.ArrowSerializer
 import org.apache.spark.sql.internal.{SessionState, SharedState, SqlApiConf, SubqueryExpression}
 import org.apache.spark.sql.sources.BaseRelation
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.util.{CloseableIterator, ExecutionListenerManager}
 import org.apache.spark.util.ArrayImplicits._
 
@@ -84,6 +84,8 @@ class SparkSession private[sql] (
     extends sql.SparkSession
     with Logging {
 
+  private val releaseLock = new Object
+  private var released = false
   private[this] val allocator = new RootAllocator()
   private[sql] lazy val cleaner = new SessionCleaner(this)
 
@@ -114,15 +116,31 @@ class SparkSession private[sql] (
   /** @inheritdoc */
   def emptyDataset[T: Encoder]: Dataset[T] = createDataset[T](Nil)
 
-  private def createDataset[T](encoder: AgnosticEncoder[T], data: Iterator[T]): Dataset[T] = {
+  private def createDataset[T](
+      encoder: AgnosticEncoder[T],
+      data: Iterator[T],
+      requestedSchema: Option[StructType] = None): Dataset[T] = {
+    val relationSchema = requestedSchema.getOrElse(encoder.schema)
     newDataset(encoder) { builder =>
       if (data.nonEmpty) {
-        val threshold = conf.get(SqlApiConf.LOCAL_RELATION_CACHE_THRESHOLD_KEY).toInt
-        val maxChunkSizeRows = conf.get(SqlApiConf.LOCAL_RELATION_CHUNK_SIZE_ROWS_KEY).toInt
-        val maxChunkSizeBytes = conf.get(SqlApiConf.LOCAL_RELATION_CHUNK_SIZE_BYTES_KEY).toInt
+        val confs = conf.getConfigMap(
+          SqlApiConf.LOCAL_RELATION_CACHE_THRESHOLD_KEY,
+          SqlApiConf.LOCAL_RELATION_CHUNK_SIZE_ROWS_KEY,
+          SqlApiConf.LOCAL_RELATION_CHUNK_SIZE_BYTES_KEY,
+          SqlApiConf.LOCAL_RELATION_BATCH_OF_CHUNKS_SIZE_BYTES_KEY,
+          SqlApiConf.ARROW_EXECUTION_USE_LARGE_VAR_TYPES,
+          SqlApiConf.SESSION_LOCAL_TIMEZONE_KEY,
+          "spark.sql.session.localRelationSizeLimit")
+
+        val threshold = confs(SqlApiConf.LOCAL_RELATION_CACHE_THRESHOLD_KEY).toInt
+        val maxChunkSizeRows = confs(SqlApiConf.LOCAL_RELATION_CHUNK_SIZE_ROWS_KEY).toInt
+        val maxChunkSizeBytes = confs(SqlApiConf.LOCAL_RELATION_CHUNK_SIZE_BYTES_KEY).toLong
         val maxBatchOfChunksSize =
-          conf.get(SqlApiConf.LOCAL_RELATION_BATCH_OF_CHUNKS_SIZE_BYTES_KEY).toLong
-        val localRelationSizeLimit = conf.get("spark.sql.session.localRelationSizeLimit").toLong
+          confs(SqlApiConf.LOCAL_RELATION_BATCH_OF_CHUNKS_SIZE_BYTES_KEY).toLong
+        val localRelationSizeLimit = confs("spark.sql.session.localRelationSizeLimit").toLong
+        val largeVarTypes =
+          confs(SqlApiConf.ARROW_EXECUTION_USE_LARGE_VAR_TYPES).toLowerCase(Locale.ROOT).toBoolean
+        val timeZoneId = confs(SqlApiConf.SESSION_LOCAL_TIMEZONE_KEY)
 
         // Serialize with chunking support
         val it = ArrowSerializer.serialize(
@@ -136,7 +154,7 @@ class SparkSession private[sql] (
           batchSizeCheckInterval = math.min(1024, maxChunkSizeRows))
 
         try {
-          val schemaBytes = encoder.schema.json.getBytes
+          val schemaBytes = relationSchema.json.getBytes
           // Schema is the first chunk, data chunks follow from the iterator
           val currentBatch = scala.collection.mutable.ArrayBuffer[Array[Byte]](schemaBytes)
           var totalChunks = 1
@@ -177,7 +195,7 @@ class SparkSession private[sql] (
             // Schema + single small data chunk: use LocalRelation with inline data
             val arrowData = ByteString.copyFrom(currentBatch.last)
             builder.getLocalRelationBuilder
-              .setSchema(encoder.schema.json)
+              .setSchema(relationSchema.json)
               .setData(arrowData)
           } else {
             // Multiple data chunks or large data: use ChunkedCachedLocalRelation
@@ -197,7 +215,7 @@ class SparkSession private[sql] (
         }
       } else {
         builder.getLocalRelationBuilder
-          .setSchema(encoder.schema.json)
+          .setSchema(relationSchema.json)
       }
     }
   }
@@ -209,7 +227,15 @@ class SparkSession private[sql] (
 
   /** @inheritdoc */
   def createDataFrame(rows: java.util.List[Row], schema: StructType): DataFrame = {
-    createDataset(RowEncoder.encoderFor(schema), rows.iterator().asScala).toDF()
+    // RowEncoder applies CHAR/VARCHAR semantics from the client process's local SqlApiConf, which
+    // can differ from the server-side configuration visible through SparkSession.conf. Send raw
+    // string values and let the server apply its policy to the separately provided logical schema.
+    val physicalSchema =
+      DataType.replaceCharVarcharWithCollationPreservingString(schema).asInstanceOf[StructType]
+    createDataset(
+      RowEncoder.encoderForResultSchema(physicalSchema),
+      rows.iterator().asScala,
+      requestedSchema = Some(schema)).toDF()
   }
 
   /** @inheritdoc */
@@ -274,6 +300,12 @@ class SparkSession private[sql] (
   /** @inheritdoc */
   override def baseRelationToDataFrame(baseRelation: BaseRelation): DataFrame =
     throw ConnectClientUnsupportedErrors.baseRelationToDataFrame()
+
+  /** @inheritdoc */
+  override def getOrCreateDataFrame(
+      path: String,
+      create: () => org.apache.spark.sql.DataFrame): DataFrame =
+    throw ConnectClientUnsupportedErrors.getOrCreateDataFrame()
 
   /** @inheritdoc */
   override def executeCommand(
@@ -546,8 +578,6 @@ class SparkSession private[sql] (
   }
 
   private[sql] def timeZoneId: String = conf.get(SqlApiConf.SESSION_LOCAL_TIMEZONE_KEY)
-  private[sql] def largeVarTypes: Boolean =
-    conf.get(SqlApiConf.ARROW_EXECUTION_USE_LARGE_VAR_TYPES).toLowerCase(Locale.ROOT).toBoolean
 
   private[sql] def execute[T](plan: proto.Plan, encoder: AgnosticEncoder[T]): SparkResult[T] = {
     val value = executeInternal(plan)
@@ -686,19 +716,26 @@ class SparkSession private[sql] (
    * @since 3.4.0
    */
   override def close(): Unit = {
-    if (releaseSessionOnClose) {
+    releaseLock.synchronized {
+      if (releaseSessionOnClose && !released && !client.channel.isShutdown) {
+        try {
+          client.releaseSession()
+          released = true
+        } catch {
+          case e: Exception => logWarning("session.stop: Failed to release session", e)
+        }
+      }
       try {
-        client.releaseSession()
+        client.shutdown()
       } catch {
-        case e: Exception => logWarning("session.stop: Failed to release session", e)
+        case e: Exception => logWarning("session.stop: Failed to shutdown the client", e)
+      }
+      try {
+        allocator.close()
+      } catch {
+        case e: Exception => logWarning("session.stop: Failed to close the allocator", e)
       }
     }
-    try {
-      client.shutdown()
-    } catch {
-      case e: Exception => logWarning("session.stop: Failed to shutdown the client", e)
-    }
-    allocator.close()
     SparkSession.onSessionClose(this)
     SparkSession.server.synchronized {
       if (SparkSession.server.isDefined) {
@@ -742,12 +779,13 @@ class SparkSession private[sql] (
   }
 
   private def processRegisteredObservedMetrics(metrics: java.util.List[ObservedMetrics]): Unit = {
-    metrics.asScala.map { metric =>
+    metrics.asScala.foreach { metric =>
       // Here we only process metrics that belong to a registered Observation object.
       // All metrics, whether registered or not, will be collected by `SparkResult`.
       val observationOrNull = observationRegistry.remove(metric.getPlanId)
       if (observationOrNull != null) {
-        observationOrNull.setMetricsAndNotify(SparkResult.transformObservedMetrics(metric))
+        val metricsResult = SparkResult.transformObservedMetrics(metric)
+        observationOrNull.setMetricsAndNotify(metricsResult)
       }
     }
   }

@@ -18,29 +18,28 @@
 """
 A loc indexer for pandas-on-Spark DataFrame/Series.
 """
+
 from abc import ABCMeta, abstractmethod
 from collections.abc import Iterable
 from functools import reduce
-from typing import Any, Optional, List, Tuple, TYPE_CHECKING, Union, cast, Sized
+from typing import TYPE_CHECKING, Any, List, Optional, Sized, Tuple, Union, cast
 
-import pandas as pd
-from pandas.api.types import is_list_like  # type: ignore[attr-defined]
 import numpy as np
+import pandas as pd
+from pandas.api.types import is_list_like
 
-from pyspark.sql import functions as F, Column as PySparkColumn
-from pyspark.sql.types import BooleanType, LongType, DataType
-from pyspark.sql.utils import is_remote
-from pyspark.errors import AnalysisException
 from pyspark import pandas as ps  # noqa: F401
+from pyspark.errors import AnalysisException
+from pyspark.loose_version import LooseVersion
 from pyspark.pandas._typing import Label, Name, Scalar
+from pyspark.pandas.exceptions import SparkPandasIndexingError, SparkPandasNotImplementedError
 from pyspark.pandas.internal import (
     DEFAULT_SERIES_NAME,
-    InternalField,
-    InternalFrame,
     NATURAL_ORDER_COLUMN_NAME,
     SPARK_DEFAULT_SERIES_NAME,
+    InternalField,
+    InternalFrame,
 )
-from pyspark.pandas.exceptions import SparkPandasIndexingError, SparkPandasNotImplementedError
 from pyspark.pandas.utils import (
     is_name_like_tuple,
     is_name_like_value,
@@ -51,6 +50,10 @@ from pyspark.pandas.utils import (
     spark_column_equals,
     verify_temp_column_name,
 )
+from pyspark.sql import Column as PySparkColumn
+from pyspark.sql import functions as F
+from pyspark.sql.types import BooleanType, DataType, LongType
+from pyspark.sql.utils import is_remote
 
 if TYPE_CHECKING:
     from pyspark.pandas.frame import DataFrame
@@ -63,9 +66,9 @@ class IndexerLike:
         from pyspark.pandas.frame import DataFrame
         from pyspark.pandas.series import Series
 
-        assert isinstance(
-            psdf_or_psser, (DataFrame, Series)
-        ), "unexpected argument type: {}".format(type(psdf_or_psser))
+        assert isinstance(psdf_or_psser, (DataFrame, Series)), (
+            "unexpected argument type: {}".format(type(psdf_or_psser))
+        )
         self._psdf_or_psser = psdf_or_psser
 
     @property
@@ -174,7 +177,7 @@ class AtIndexer(IndexerLike):
 
         values = pdf.iloc[:, 0].values
         return (
-            values if (len(row_sel) < self._internal.index_level or len(values) > 1) else values[0]
+            values if (len(row_sel) < self._internal.index_level or len(values) > 1) else values[0]  # type: ignore[return-value]
         )
 
 
@@ -534,6 +537,12 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
                 else:
                     sdf = sdf.limit(sdf.count() + limit)
                 sdf = sdf.drop(NATURAL_ORDER_COLUMN_NAME)
+
+            if is_remote():
+                # Trigger plan analysis on Spark Connect here so analysis errors are caught
+                # before `InternalFrame.__init__`. `isStreaming` also caches the value used
+                # by `InternalFrame.__init__` immediately after.
+                sdf.isStreaming
         except AnalysisException:
             if is_remote():
                 from pyspark.sql.connect.column import Column as ConnectColumn
@@ -575,7 +584,7 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
             if length == 0:
                 raise KeyError(name_like_string(key))
             elif length == 1:
-                return pdf_or_pser.iloc[0]
+                return pdf_or_pser.iloc[0]  # type: ignore[return-value]
             else:
                 return psdf_or_psser
         else:
@@ -586,6 +595,16 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
         from pyspark.pandas.series import Series, first_series
 
         if self._is_series:
+            if LooseVersion(pd.__version__) >= "3.0.0":
+                # pandas 3 CoW: mutating a Series view should not mutate the parent DataFrame.
+                self._psdf_or_psser._update_anchor(
+                    DataFrame(
+                        self._psdf_or_psser._psdf._internal.select_column(
+                            self._psdf_or_psser._column_label
+                        )
+                    )
+                )
+
             if (
                 isinstance(key, Series)
                 and (isinstance(self, iLocIndexer) or not same_anchor(key, self._psdf_or_psser))
@@ -610,22 +629,23 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
                     psdf[temp_value_col] = value
                 psdf = psdf.sort_values(temp_natural_order).drop(columns=temp_natural_order)
 
-                psser = psdf._psser_for(column_label)
                 if isinstance(key, Series):
-                    key = F.col(
-                        "`{}`".format(psdf[temp_key_col]._internal.data_spark_column_names[0])
-                    )
+                    key = psdf[temp_key_col].spark.column
                 if isinstance(value, Series):
-                    value = F.col(
-                        "`{}`".format(psdf[temp_value_col]._internal.data_spark_column_names[0])
-                    )
+                    value = psdf[temp_value_col].spark.column
 
-                type(self)(psser)[key] = value
+                if isinstance(self, iLocIndexer):
+                    col_sel = psdf._internal.column_labels.index(column_label)
+                else:
+                    col_sel = column_label
+                type(self)(psdf)[key, col_sel] = value
+
+                psser = psdf._psser_for(column_label)
 
                 if self._psdf_or_psser.name is None:
                     psser = psser.rename()
 
-                self._psdf_or_psser._psdf._update_internal_frame(
+                self._psdf_or_psser._update_internal_frame(
                     psser._psdf[
                         self._psdf_or_psser._psdf._internal.column_labels
                     ]._internal.resolved_copy,
@@ -660,9 +680,10 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
             )
 
             internal = self._internal.with_new_spark_column(
-                self._psdf_or_psser._column_label, scol  # TODO: dtype?
+                self._psdf_or_psser._column_label,
+                scol,  # TODO: dtype?
             )
-            self._psdf_or_psser._psdf._update_internal_frame(internal, check_same_anchor=False)
+            self._psdf_or_psser._update_internal_frame(internal, check_same_anchor=False)
         else:
             assert self._is_df
 
@@ -720,7 +741,13 @@ class LocIndexerLike(IndexerLike, metaclass=ABCMeta):
 
             cond, limit, remaining_index = self._select_rows(rows_sel)
             missing_keys: List[Name] = []
-            _, data_spark_columns, _, _, _ = self._select_cols(cols_sel, missing_keys=missing_keys)
+            (
+                _,
+                data_spark_columns,
+                _,
+                _,
+                _,
+            ) = self._select_cols(cols_sel, missing_keys=missing_keys)
 
             if cond is None:
                 cond = F.lit(True)
@@ -1827,7 +1854,7 @@ class iLocIndexer(LocIndexerLike):
                         )
         super().__setitem__(key, value)
         # Update again with resolved_copy to drop extra columns.
-        self._psdf._update_internal_frame(
+        self._psdf_or_psser._update_internal_frame(
             self._psdf._internal.resolved_copy, check_same_anchor=False
         )
 
@@ -1837,12 +1864,14 @@ class iLocIndexer(LocIndexerLike):
 
 
 def _test() -> None:
-    import os
     import doctest
+    import os
     import sys
-    from pyspark.sql import SparkSession
-    import pyspark.pandas.indexing
+
     from pandas.util.version import Version
+
+    import pyspark.pandas.indexing
+    from pyspark.sql import SparkSession
 
     os.chdir(os.environ["SPARK_HOME"])
 
@@ -1859,7 +1888,7 @@ def _test() -> None:
         .appName("pyspark.pandas.indexing tests")
         .getOrCreate()
     )
-    (failure_count, test_count) = doctest.testmod(
+    failure_count, test_count = doctest.testmod(
         pyspark.pandas.indexing,
         globs=globs,
         optionflags=doctest.ELLIPSIS | doctest.NORMALIZE_WHITESPACE,

@@ -33,12 +33,14 @@ import org.apache.spark.{SPARK_VERSION_SHORT, SparkException, SparkUnsupportedOp
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{SPARK_LEGACY_DATETIME_METADATA_KEY, SPARK_LEGACY_INT96_METADATA_KEY, SPARK_TIMEZONE_METADATA_KEY, SPARK_VERSION_METADATA_KEY}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.SpecializedGetters
-import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.catalyst.expressions.{SpecializedGetters, UnsafeArrayData, UnsafeRow}
+import org.apache.spark.sql.catalyst.util.{DateTimeUtils, STUtils}
 import org.apache.spark.sql.execution.datasources.DataSourceUtils
+import org.apache.spark.sql.execution.datasources.parquet.types.ops.ParquetTypeOps
 import org.apache.spark.sql.internal.{LegacyBehaviorPolicy, SQLConf}
 import org.apache.spark.sql.types._
 import org.apache.spark.types.variant.Variant
+import org.apache.spark.unsafe.Platform
 
 /**
  * A Parquet [[WriteSupport]] implementation that writes Catalyst [[InternalRow]]s as Parquet
@@ -191,6 +193,19 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
   // `inShredded` indicates whether the current traversal is nested within a shredded Variant
   // schema. This affects how timestamp values are written.
   private def makeWriter(dataType: DataType, inShredded: Boolean): ValueWriter = {
+    // Types Framework: framework FIRST, original match as fallback.
+    // The recursive callback passes makeWriter (framework-first) so that sub-fields of
+    // struct-backed types also go through the framework, consistent with schema conversion.
+    // NOTE: recordConsumer is null during init() when makeWriter is first called -
+    // it's set later in prepareForWrite(). The existing code works because closures
+    // over `this.recordConsumer` (a var field) capture the var reference, not its value.
+    // We wrap in a lambda to achieve the same lazy evaluation for the ops method.
+    ParquetTypeOps(dataType)
+      .map(_.makeWriter(() => recordConsumer, makeWriter(_, inShredded)))
+      .getOrElse(makeWriterDefault(dataType, inShredded))
+  }
+
+  private def makeWriterDefault(dataType: DataType, inShredded: Boolean): ValueWriter =
     dataType match {
       case NullType => // No values of NullType should ever be written, as all values are null.
         (_: SpecializedGetters, _: Int) => throw SparkUnsupportedOperationException()
@@ -229,8 +244,19 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
 
       case _: StringType =>
         (row: SpecializedGetters, ordinal: Int) =>
-          recordConsumer.addBinary(
-            Binary.fromReusedByteArray(row.getUTF8String(ordinal).getBytes))
+          val value = row.getUTF8String(ordinal)
+          recordConsumer.addBinary(value.getBaseObject match {
+            case bytes: Array[Byte] =>
+              // Mark the bytes as reused so Parquet copies values that it retains.
+              if (value.getBaseOffset == Platform.BYTE_ARRAY_OFFSET &&
+                  value.numBytes() == bytes.length) {
+                Binary.fromReusedByteArray(bytes)
+              } else {
+                Binary.fromReusedByteArray(bytes,
+                  (value.getBaseOffset - Platform.BYTE_ARRAY_OFFSET).toInt, value.numBytes())
+              }
+            case _ => Binary.fromConstantByteArray(value.getBytes)
+          })
 
       case TimestampType =>
         if (inShredded) {
@@ -268,13 +294,35 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
         // MICROS time unit.
         (row: SpecializedGetters, ordinal: Int) => recordConsumer.addLong(row.getLong(ordinal))
 
-      case _: TimeType =>
-        (row: SpecializedGetters, ordinal: Int) =>
-          recordConsumer.addLong(DateTimeUtils.nanosToMicros(row.getLong(ordinal)))
-
       case BinaryType =>
         (row: SpecializedGetters, ordinal: Int) =>
-          recordConsumer.addBinary(Binary.fromReusedByteArray(row.getBinary(ordinal)))
+          recordConsumer.addBinary(row match {
+            case _: UnsafeRow | _: UnsafeArrayData =>
+              val value = row.getBinaryView(ordinal)
+              value.getBaseObject match {
+                case bytes: Array[Byte] =>
+                  // Mark the bytes as reused so Parquet copies values that it retains.
+                  Binary.fromReusedByteArray(bytes,
+                    (value.getBaseOffset - Platform.BYTE_ARRAY_OFFSET).toInt, value.numBytes())
+                case _ => Binary.fromConstantByteArray(value.getBytes)
+              }
+            // Generic rows and arrays hold Array[Byte], so getBinaryView would fail on them.
+            case _ => Binary.fromReusedByteArray(row.getBinary(ordinal))
+          })
+
+      case _: GeometryType =>
+        (row: SpecializedGetters, ordinal: Int) =>
+          // Data is written to Parquet using the WKB format, as per spec:
+          // https://parquet.apache.org/docs/file-format/types/geospatial/.
+          val wkb = STUtils.stGeomAsBinary(row.getBinaryView(ordinal))
+          recordConsumer.addBinary(Binary.fromReusedByteArray(wkb))
+
+      case _: GeographyType =>
+        (row: SpecializedGetters, ordinal: Int) =>
+          // Data is written to Parquet using the WKB format, as per spec:
+          // https://parquet.apache.org/docs/file-format/types/geospatial/.
+          val wkb = STUtils.stGeogAsBinary(row.getBinaryView(ordinal))
+          recordConsumer.addBinary(Binary.fromReusedByteArray(wkb))
 
       case DecimalType.Fixed(precision, scale) =>
         makeDecimalWriter(precision, scale)
@@ -319,7 +367,6 @@ class ParquetWriteSupport extends WriteSupport[InternalRow] with Logging {
 
       case _ => throw SparkException.internalError(s"Unsupported data type $dataType.")
     }
-  }
 
   private def makeDecimalWriter(precision: Int, scale: Int): ValueWriter = {
     assert(

@@ -21,7 +21,6 @@ import java.io.{ByteArrayInputStream, ByteArrayOutputStream, File, IOException, 
 import java.net.URI
 import java.util
 import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.collection.mutable
@@ -38,12 +37,11 @@ import org.scalatest.time.SpanSugar._
 
 import org.apache.spark._
 import org.apache.spark.LocalSparkContext._
-import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection, UnsafeRow}
 import org.apache.spark.sql.catalyst.util.quietly
 import org.apache.spark.sql.execution.streaming._
-import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, ChecksumCheckpointFileManager, ChecksumFile}
+import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
 import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, StreamExecution}
 import org.apache.spark.sql.execution.streaming.state.StateStoreCoordinatorSuite.withCoordinatorRef
 import org.apache.spark.sql.functions.count
@@ -53,138 +51,6 @@ import org.apache.spark.sql.types._
 import org.apache.spark.tags.ExtendedSQLTest
 import org.apache.spark.unsafe.types.UTF8String
 import org.apache.spark.util.Utils
-
-/**
- * A test StateStoreProvider implementation that controls maintenance execution
- * timing using a CountDownLatch to simulate concurrent maintenance scenarios.
- *
- * This provider is used to test the scenario where a task thread attempts to
- * unload a provider via maintenance while it's already being processed by a
- * maintenance thread. This tests the awaitProcessThisPartition functionality
- * that ensures proper synchronization in StateStore's maintenance thread pool.
- */
-class SignalingStateStoreProvider extends StateStoreProvider with Logging {
-  import SignalingStateStoreProvider._
-  private var id: StateStoreId = null
-
-  override def init(
-      stateStoreId: StateStoreId,
-      keySchema: StructType,
-      valueSchema: StructType,
-      keyStateEncoderSpec: KeyStateEncoderSpec,
-      useColumnFamilies: Boolean,
-      storeConfs: StateStoreConf,
-      hadoopConf: Configuration,
-      useMultipleValuesPerKey: Boolean = false,
-      stateSchemaProvider: Option[StateSchemaProvider] = None): Unit = {
-    id = stateStoreId
-  }
-
-  override def stateStoreId: StateStoreId = id
-
-  /**
-   * Records which thread called close() to verify that only maintenance threads close providers
-   */
-  override def close(): Unit = {
-    closeThreadName = Thread.currentThread.getName
-  }
-
-  /**
-   * This test implementation doesn't need to provide an actual store
-   */
-  override def getStore(
-      version: Long,
-      uniqueId: Option[String],
-      forceSnapshotOnCommit: Boolean = false,
-      loadEmpty: Boolean = false): StateStore = null
-
-  /**
-   * Simulates a maintenance operation that blocks until a signal is received.
-   * This allows testing the scenario where a provider is already under maintenance
-   * when a task thread tries to trigger another maintenance operation on it.
-   */
-  override def doMaintenance(): Unit = {
-    maintenanceStarted = true
-    logInfo(s"Maintenance started on thread: ${Thread.currentThread().getName}")
-
-    // Block until the test signals to continue
-    continueSignal.await()
-
-    logInfo(s"Maintenance continuing after signal on thread: ${Thread.currentThread().getName}")
-  }
-}
-
-/**
- * Companion object that tracks state and provides synchronization primitives
- * for testing concurrent maintenance scenarios
- */
-object SignalingStateStoreProvider extends Logging {
-  // For tracking state across threads
-  var maintenanceStarted: Boolean = false
-  var taskSubmittedMaintenance: Boolean = false
-  var closeThreadName: String = ""
-
-  // Added for queue testing
-  var providerWasQueued: Boolean = false
-
-  // For coordination between threads
-  var continueSignal = new CountDownLatch(1)
-  val maintenanceStartedLatch = new CountDownLatch(1)
-  val taskAttemptCompletedLatch = new CountDownLatch(1)
-
-  /**
-   * Resets all test state between test runs
-   */
-  def reset(): Unit = {
-    maintenanceStarted = false
-    taskSubmittedMaintenance = false
-    closeThreadName = ""
-
-    // Reset the latch to ensure maintenance will block again
-    try {
-      continueSignal = new CountDownLatch(1)
-    } catch {
-      case e: Exception =>
-        logError(s"Error resetting latch: ${e.getMessage}")
-    }
-  }
-}
-
-class FakeStateStoreProviderTracksCloseThread extends StateStoreProvider {
-  import FakeStateStoreProviderTracksCloseThread._
-  private var id: StateStoreId = null
-
-  override def init(
-      stateStoreId: StateStoreId,
-      keySchema: StructType,
-      valueSchema: StructType,
-      keyStateEncoderSpec: KeyStateEncoderSpec,
-      useColumnFamilies: Boolean,
-      storeConfs: StateStoreConf,
-      hadoopConf: Configuration,
-      useMultipleValuesPerKey: Boolean = false,
-      stateSchemaProvider: Option[StateSchemaProvider] = None): Unit = {
-    id = stateStoreId
-  }
-
-  override def stateStoreId: StateStoreId = id
-
-  override def close(): Unit = {
-    closeThreadNames = Thread.currentThread.getName :: closeThreadNames
-  }
-
-  override def getStore(
-      version: Long,
-      uniqueId: Option[String],
-      forceSnapshotOnCommit: Boolean = false,
-      loadEmpty: Boolean = false): StateStore = null
-
-  override def doMaintenance(): Unit = {}
-}
-
-private object FakeStateStoreProviderTracksCloseThread {
-  var closeThreadNames: List[String] = Nil
-}
 
 // MaintenanceErrorOnCertainPartitionsProvider is a test-only provider that throws an
 // exception during maintenance for partitions 0 and 1 (these are arbitrary choices). It is
@@ -211,11 +77,20 @@ class MaintenanceErrorOnCertainPartitionsProvider extends HDFSBackedStateStorePr
       storeConfs, hadoopConf, useMultipleValuesPerKey)
   }
 
-  override def doMaintenance(): Unit = {
+  private def maybeThrow(): Unit = {
     if (id.partitionId == 0 || id.partitionId == 1) {
       throw new RuntimeException("Intentional maintenance failure")
     }
-    super.doMaintenance()
+  }
+
+  override def doSnapshotMaintenance(): Unit = {
+    maybeThrow()
+    super.doSnapshotMaintenance()
+  }
+
+  override def doCleanupMaintenance(): Unit = {
+    maybeThrow()
+    super.doCleanupMaintenance()
   }
 }
 
@@ -270,17 +145,24 @@ private object FakeStateStoreProviderWithMaintenanceError {
 class MaintenanceCountingStateStoreProvider extends HDFSBackedStateStoreProvider {
   import MaintenanceCountingStateStoreProvider._
 
-  override def doMaintenance(): Unit = {
-    maintenanceCallCount.incrementAndGet()
-    super.doMaintenance()
+  override def doSnapshotMaintenance(): Unit = {
+    snapshotMaintenanceCallCount.incrementAndGet()
+    super.doSnapshotMaintenance()
+  }
+
+  override def doCleanupMaintenance(): Unit = {
+    cleanupMaintenanceCallCount.incrementAndGet()
+    super.doCleanupMaintenance()
   }
 }
 
 private object MaintenanceCountingStateStoreProvider {
-  val maintenanceCallCount = new java.util.concurrent.atomic.AtomicInteger(0)
+  val snapshotMaintenanceCallCount = new java.util.concurrent.atomic.AtomicInteger(0)
+  val cleanupMaintenanceCallCount = new java.util.concurrent.atomic.AtomicInteger(0)
 
   def reset(): Unit = {
-    maintenanceCallCount.set(0)
+    snapshotMaintenanceCallCount.set(0)
+    cleanupMaintenanceCallCount.set(0)
   }
 }
 
@@ -301,262 +183,6 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
     StateStore.stop()
     require(!StateStore.isMaintenanceRunning)
   }
-
-  test("SPARK-51596: submitMaintenanceWorkForProvider from task thread adds" +
-    " to queue when timeout occurs") {
-    // Reset tracking variables for a clean test
-    SignalingStateStoreProvider.reset()
-
-    val sqlConf = getDefaultSQLConf(
-      SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
-      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get
-    )
-
-    // Critical: Set a very short timeout to ensure awaitProcessThisPartition fails quickly
-    sqlConf.setConf(SQLConf.STATE_STORE_MAINTENANCE_PROCESSING_TIMEOUT, 1L) // 1 second
-
-    // Maintenance interval large enough that we control timing manually
-    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 30000L)
-    sqlConf.setConf(SQLConf.NUM_STATE_STORE_MAINTENANCE_THREADS, 4)
-
-    // Use our test provider
-    sqlConf.setConf(
-      SQLConf.STATE_STORE_PROVIDER_CLASS,
-      classOf[SignalingStateStoreProvider].getName
-    )
-
-    val conf = new SparkConf().setMaster("local").setAppName("test")
-
-    withSpark(SparkContext.getOrCreate(conf)) { sc =>
-      withCoordinatorRef(sc) { _ =>
-        val rootLocation = s"${Utils.createTempDir().getAbsolutePath}/spark-51596-timeout-queue"
-        val providerId = StateStoreProviderId(StateStoreId(rootLocation, 0, 0), UUID.randomUUID)
-
-        // Load the provider to start the maintenance system
-        StateStore.get(
-          providerId,
-          keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
-          0, None, None, useColumnFamilies = false,
-          new StateStoreConf(sqlConf), new Configuration()
-        )
-
-        // Access the queue via reflection for verification
-        val queueField = PrivateMethod[ConcurrentLinkedQueue[
-          (StateStoreProviderId, StateStoreProvider)]](
-          Symbol("unloadedProvidersToClose"))
-        val queue = StateStore invokePrivate queueField()
-        assert(queue.isEmpty, "Queue should start empty")
-
-        // Manually trigger maintenance which will block
-        val maintenanceMethod = PrivateMethod[Unit](Symbol("doMaintenance"))
-        StateStore invokePrivate maintenanceMethod()
-
-        // Wait for maintenance to start
-        eventually(timeout(5.seconds)) {
-          assert(SignalingStateStoreProvider.maintenanceStarted)
-          assert(StateStore.isLoaded(providerId))
-        }
-
-        // Now get access to the provider to simulate a task thread
-        val loadedProvidersField = PrivateMethod[
-          mutable.HashMap[StateStoreProviderId, StateStoreProvider]](
-          Symbol("loadedProviders"))
-        val loadedProviders = StateStore invokePrivate loadedProvidersField()
-        val provider = loadedProviders.synchronized { loadedProviders.get(providerId).get }
-        val maintenancePartitionsField = PrivateMethod[
-          mutable.HashSet[StateStoreProviderId]](
-          Symbol("maintenancePartitions"))
-        val maintenancePartitions = StateStore invokePrivate maintenancePartitionsField()
-
-        // Create a task thread that will attempt to submit maintenance
-        val taskThread = new Thread(() => {
-          try {
-            // Call submitMaintenanceWorkForProvider directly since that's what we're testing
-            val submitMaintenanceMethod = PrivateMethod[Unit](
-              Symbol("submitMaintenanceWorkForProvider"))
-            StateStore invokePrivate submitMaintenanceMethod(
-              providerId, provider, new StateStoreConf(sqlConf),
-              MaintenanceTaskType.FromTaskThread)
-
-            SignalingStateStoreProvider.taskSubmittedMaintenance = true
-            SignalingStateStoreProvider.taskAttemptCompletedLatch.countDown()
-          } catch {
-            case e: Exception =>
-              logError(s"Error in task thread: ${e.getMessage}", e)
-          }
-        })
-
-        // Start the task thread - it should timeout and add provider to queue
-        taskThread.start()
-
-        // Wait for task attempt to complete
-        assert(SignalingStateStoreProvider
-          .taskAttemptCompletedLatch.await(10, TimeUnit.SECONDS),
-          "Task thread didn't complete")
-
-        // Critical verification: After timeout, the provider should be in the queue
-        eventually(timeout(5.seconds)) {
-          assert(queue.size() == 1, "Provider should be queued after timeout")
-        }
-        val (queuedId, _) = queue.peek()
-        assert(queuedId == providerId, "Queued provider has wrong ID")
-
-        // Now allow the first maintenance to complete
-        SignalingStateStoreProvider.continueSignal.countDown()
-
-        eventually(timeout(5.seconds)) {
-          assert(maintenancePartitions.isEmpty,
-            "Maintenance partitions should be removed from")
-        }
-        // Manually trigger another maintenance to process the queue
-        StateStore invokePrivate maintenanceMethod()
-
-        // Verify the queue eventually gets processed
-        eventually(timeout(5.seconds)) {
-          assert(queue.isEmpty, "Queue should be emptied after maintenance")
-        }
-      }
-    }
-  }
-
-  test("SPARK-51596: queued maintenance tasks get processed when lock is available") {
-    // Reset tracking variables for a clean test
-    SignalingStateStoreProvider.reset()
-
-    val sqlConf = getDefaultSQLConf(
-      SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
-      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get
-    )
-    // Use a maintenance interval large enough that we control timing explicitly
-    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 30000L)
-    // Set our special provider class that lets us control maintenance timing
-    sqlConf.setConf(
-      SQLConf.STATE_STORE_PROVIDER_CLASS,
-      classOf[SignalingStateStoreProvider].getName
-    )
-
-    val conf = new SparkConf().setMaster("local").setAppName("test")
-
-    withSpark(SparkContext.getOrCreate(conf)) { sc =>
-      withCoordinatorRef(sc) { coordinatorRef =>
-        val rootLocation = s"${Utils.createTempDir().getAbsolutePath}/spark-51596-queue"
-
-        // Create two providers that we'll use for the test
-        val provider1Id =
-          StateStoreProviderId(StateStoreId(rootLocation, 0, 0), UUID.randomUUID)
-        val provider2Id =
-          StateStoreProviderId(StateStoreId(rootLocation, 0, 1), UUID.randomUUID)
-
-        // Get the first provider to load it
-        StateStore.get(
-          provider1Id,
-          keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
-          0, None, None, useColumnFamilies = false,
-          new StateStoreConf(sqlConf), new Configuration()
-        )
-
-        // Manually trigger maintenance for provider1, which will block in doMaintenance()
-        val maintenanceMethod = PrivateMethod[Unit](Symbol("doMaintenance"))
-        StateStore invokePrivate maintenanceMethod()
-
-        // Wait for maintenance to start before continuing
-        eventually(timeout(5.seconds)) {
-          assert(SignalingStateStoreProvider.maintenanceStarted)
-          assert(StateStore.isLoaded(provider1Id))
-        }
-
-        // Now make the first provider "stale" by reporting it active on another executor
-        coordinatorRef.reportActiveInstance(provider1Id, "otherhost", "otherexec", Seq.empty)
-
-        // Get provider2 which will cause a maintenance task for provider1 to be queued
-        // (since provider1 is already under maintenance and can't be processed immediately)
-        StateStore.get(
-          provider2Id,
-          keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
-          0, None, None, useColumnFamilies = false,
-          new StateStoreConf(sqlConf), new Configuration()
-        )
-
-        // Mark that task submitted maintenance
-        SignalingStateStoreProvider.taskSubmittedMaintenance = true
-
-        // Unblock the first maintenance operation
-        SignalingStateStoreProvider.continueSignal.countDown()
-
-        // Verify that provider1 is eventually unloaded by the maintenance thread
-        // after the first maintenance completes and the queued maintenance runs
-        eventually(timeout(5.seconds)) {
-          // Provider1 should be unloaded
-          assert(!StateStore.isLoaded(provider1Id))
-          // Provider2 should still be loaded
-          assert(StateStore.isLoaded(provider2Id))
-          // Close should have been called on a maintenance thread
-          assert(SignalingStateStoreProvider.closeThreadName.contains("maintenance"))
-        }
-
-        // Get the partitionsForMaintenance field to check the queue is empty
-        val partitionsField = PrivateMethod[
-          ConcurrentLinkedQueue[StateStoreProviderId]](Symbol("unloadedProvidersToClose"))
-        val queue = StateStore invokePrivate partitionsField()
-        assert(queue.isEmpty, "Maintenance queue should be empty after processing queued tasks")
-      }
-    }
-  }
-
-  test("SPARK-51596: unloading only occurs on maintenance thread but occurs promptly") {
-    // Reset closeThreadNames
-    FakeStateStoreProviderTracksCloseThread.closeThreadNames = Nil
-
-    val sqlConf = getDefaultSQLConf(
-      SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.defaultValue.get,
-      SQLConf.MAX_BATCHES_TO_RETAIN_IN_MEMORY.defaultValue.get
-    )
-    // Make maintenance interval very large (30s) so that task thread runs before maintenance.
-    sqlConf.setConf(SQLConf.STREAMING_MAINTENANCE_INTERVAL, 30000L)
-    // Use the `FakeStateStoreProviderTracksCloseThread` to run the test
-    sqlConf.setConf(
-      SQLConf.STATE_STORE_PROVIDER_CLASS,
-      classOf[FakeStateStoreProviderTracksCloseThread].getName
-    )
-
-    val conf = new SparkConf().setMaster("local").setAppName("test")
-
-    withSpark(SparkContext.getOrCreate(conf)) { sc =>
-      withCoordinatorRef(sc) { coordinatorRef =>
-        val rootLocation = s"${Utils.createTempDir().getAbsolutePath}/spark-51596"
-        val providerId =
-          StateStoreProviderId(StateStoreId(rootLocation, 0, 0), UUID.randomUUID)
-        val providerId2 =
-          StateStoreProviderId(StateStoreId(rootLocation, 0, 1), UUID.randomUUID)
-
-        // Create provider to start the maintenance task + pool
-        StateStore.get(
-          providerId,
-          keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
-          0, None, None, useColumnFamilies = false, new StateStoreConf(sqlConf), new Configuration()
-        )
-
-        // Report instance active on another executor
-        coordinatorRef.reportActiveInstance(providerId, "otherhost", "otherexec", Seq.empty)
-
-        // Load another provider to trigger task unload
-        StateStore.get(
-          providerId2,
-          keySchema, valueSchema, NoPrefixKeyStateEncoderSpec(keySchema),
-          0, None, None, useColumnFamilies = false, new StateStoreConf(sqlConf), new Configuration()
-        )
-
-        // Wait for close to occur. Timeout is less than maintenance interval,
-        // so should only close by task triggering.
-        eventually(timeout(5.seconds)) {
-          assert(FakeStateStoreProviderTracksCloseThread.closeThreadNames.size == 1)
-          FakeStateStoreProviderTracksCloseThread.closeThreadNames.foreach { name =>
-            assert(name.contains("state-store-maintenance-thread"))}
-        }
-      }
-    }
-  }
-
 
   test("retaining only two latest versions when MAX_BATCHES_TO_RETAIN_IN_MEMORY set to 2") {
     tryWithProviderResource(
@@ -617,6 +243,31 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
         matchPVals = true
       )
 
+    }
+  }
+
+  test("HDFS: split maintenance methods upload snapshots and clean up old files separately") {
+    tryWithProviderResource(newStoreProvider(opId = Random.nextInt(), partition = 0,
+      minDeltasForSnapshot = 5)) { provider =>
+      for (i <- 1 to 21) {
+        val store = provider.getStore(i - 1)
+        put(store, "a", 0, i)
+        store.commit()
+        // Snapshot and cleanup run as independent operations.
+        provider.doSnapshotMaintenance()
+        provider.doCleanupMaintenance()
+      }
+
+      // Snapshots are uploaded by doSnapshotMaintenance (at versions 6, 12, 18 given
+      // minDeltasForSnapshot = 5) and doCleanupMaintenance removes old files, retaining only
+      // the last numVersionsToRetain (default 2) versions anchored on the latest snapshot (18).
+      val basePath = provider.stateStoreId.storeCheckpointLocation()
+      val remainingFiles = new File(basePath.toString)
+        .listFiles().filter(f => f.isFile && !f.getName.startsWith("."))
+        .map(_.getName).filterNot(_.endsWith(".crc")).toSet
+      assert(remainingFiles ===
+        Set("18.snapshot", "18.delta", "19.delta", "20.delta", "21.delta"),
+        s"Unexpected remaining files: $remainingFiles")
     }
   }
 
@@ -1081,27 +732,30 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
             assert(StateStore.isLoaded(storeProviderId1), "Store is not loaded")
           }
 
-          // Record the current maintenance call count before deactivation
-          val maintenanceCountBeforeDeactivate =
-            MaintenanceCountingStateStoreProvider.maintenanceCallCount.get()
+          // Record the current maintenance call counts before deactivation
+          val snapshotCountBefore =
+            MaintenanceCountingStateStoreProvider.snapshotMaintenanceCallCount.get()
+          val cleanupCountBefore =
+            MaintenanceCountingStateStoreProvider.cleanupMaintenanceCallCount.get()
 
-          // Deactivate the store instance - this should trigger maintenance before unload
+          // Deactivate the store instance - this should trigger maintenance before close. In the
+          // decoupled design, the provider is removed from loadedProviders before close completes
+          // (removal and close are separate events), so we wait for all conditions together.
           coordinatorRef.deactivateInstances(storeProviderId1.queryRunId)
 
-          // Wait for the store to be unloaded
           eventually(timeout(timeoutDuration)) {
             assert(!StateStore.isLoaded(storeProviderId1), "Store was not unloaded")
+            val snapshotCountAfter =
+              MaintenanceCountingStateStoreProvider.snapshotMaintenanceCallCount.get()
+            val cleanupCountAfter =
+              MaintenanceCountingStateStoreProvider.cleanupMaintenanceCallCount.get()
+            assert(snapshotCountAfter > snapshotCountBefore,
+              s"Snapshot maintenance should run before close. " +
+                s"Before: $snapshotCountBefore, After: $snapshotCountAfter")
+            assert(cleanupCountAfter > cleanupCountBefore,
+              s"Cleanup maintenance should run before close. " +
+                s"Before: $cleanupCountBefore, After: $cleanupCountAfter")
           }
-
-          // Get the maintenance count after unload
-          val maintenanceCountAfterUnload =
-            MaintenanceCountingStateStoreProvider.maintenanceCallCount.get()
-
-          // Ensure that maintenance was called at least one more time during unload
-          assert(maintenanceCountAfterUnload > maintenanceCountBeforeDeactivate,
-            s"Maintenance should be called before unload. " +
-              s"Before: $maintenanceCountBeforeDeactivate, " +
-              s"After: $maintenanceCountAfterUnload")
         }
       }
     }
@@ -1195,13 +849,13 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
 
     // Put should create a temp file
     put(store0, "a", 0, 1)
-    assert(numTempFiles === 2)
+    assert(numTempFiles === 1)
     assert(numDeltaFiles === 0)
 
     // Commit should remove temp file and create a delta file
     store0.commit()
     assert(numTempFiles === 0)
-    assert(numDeltaFiles === 2)
+    assert(numDeltaFiles === 1)
 
     // Remove should create a temp file
     val store1 = shouldNotCreateTempFile {
@@ -1211,13 +865,13 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
         version = 1, None, None, useColumnFamilies = false, storeConf, hadoopConf)
     }
     remove(store1, _._1 == "a")
-    assert(numTempFiles === 2)
-    assert(numDeltaFiles === 2)
+    assert(numTempFiles === 1)
+    assert(numDeltaFiles === 1)
 
     // Commit should remove temp file and create a delta file
     store1.commit()
     assert(numTempFiles === 0)
-    assert(numDeltaFiles === 4)
+    assert(numDeltaFiles === 2)
 
     // Commit without any updates should create a delta file
     val store2 = shouldNotCreateTempFile {
@@ -1228,17 +882,17 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
     }
     store2.commit()
     assert(numTempFiles === 0)
-    assert(numDeltaFiles === 6)
+    assert(numDeltaFiles === 3)
   }
 
   test("SPARK-21145: Restarted queries create new provider instances") {
     try {
       val checkpointLocation = Utils.createTempDir().getAbsoluteFile
-      implicit val spark: SparkSession = SparkSession.builder().master("local[2]").getOrCreate()
+      val spark: SparkSession = SparkSession.builder().master("local[2]").getOrCreate()
       SparkSession.setActiveSession(spark)
       spark.conf.set(SQLConf.SHUFFLE_PARTITIONS.key, "1")
       import spark.implicits._
-      val inputData = MemoryStream[Int]
+      val inputData = MemoryStream[Int](spark)
 
       def runQueryAndGetLoadedProviders(): Seq[StateStoreProvider] = {
         val aggregated = inputData.toDF().groupBy("value").agg(count("*"))
@@ -1463,7 +1117,6 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
 
   test("Auto snapshot repair") {
     withSQLConf(
-      SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString,
       SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.key -> "1" // for hdfs means every 2 versions
     ) {
       val storeId = StateStoreId(newDir(), 0L, 1)
@@ -1708,9 +1361,34 @@ class StateStoreSuite extends StateStoreSuiteBase[HDFSBackedStateStoreProvider]
     filePath.createNewFile()
   }
 
+  // The trait return type of replayStateFromSnapshot is the writable StateStore. On
+  // HDFS, the writable and read-only stores are separate classes, so a readOnly=true
+  // call cannot honor the flag through this method. The provider rejects it and directs
+  // callers to replayReadStateFromSnapshot. (RocksDB's StateStore class is unified and
+  // respects the flag internally, so RocksDB still implements both paths via this entry
+  // point.)
+  test("replayStateFromSnapshot rejects readOnly=true (use replayReadStateFromSnapshot)") {
+    tryWithProviderResource(newStoreProvider(opId = Random.nextInt(), partition = 0,
+        minDeltasForSnapshot = 1)) { provider =>
+      val s1 = provider.getStore(0)
+      put(s1, "a", 1, 1)
+      s1.commit()
+      val s2 = provider.getStore(1)
+      put(s2, "a", 2, 2)
+      s2.commit()
+      provider.doMaintenance()
+
+      val ex = intercept[IllegalArgumentException] {
+        provider.asInstanceOf[SupportsFineGrainedReplay]
+          .replayStateFromSnapshot(1, 2, readOnly = true)
+      }
+      assert(ex.getMessage.contains("replayReadStateFromSnapshot"))
+    }
+  }
+
   override protected def testQuietly(name: String)(f: => Unit): Unit = {
     // Use the implementation from StateStoreSuiteBase.
-    // There is another in SQLTestUtils. Doing this to avoid conflict error.
+    // There is another in QueryTest. Doing this to avoid conflict error.
     super[StateStoreSuiteBase].testQuietly(name)(f)
   }
 }
@@ -2246,252 +1924,6 @@ abstract class StateStoreSuiteBase[ProviderClass <: StateStoreProvider]
 
       version = store.commit()
     }
-  }
-
-  testWithAllCodec("file checksum can be enabled and disabled for the same checkpoint") { _ =>
-    val storeId = StateStoreId(newDir(), 0L, 1)
-    var version = 0L
-
-    // Commit to store using file checksum
-    withSQLConf(SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> true.toString) {
-      tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-        val store = provider.getStore(version)
-        put(store, "1", 11, 100)
-        put(store, "2", 22, 200)
-        version = store.commit()
-      }
-    }
-
-    // Reload the store and commit without file checksum
-    withSQLConf(SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString) {
-      tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-        assert(version == 1)
-        val store = provider.getStore(version)
-        assert(get(store, "1", 11) === Some(100))
-        assert(get(store, "2", 22) === Some(200))
-
-        put(store, "3", 33, 300)
-        put(store, "4", 44, 400)
-        version = store.commit()
-      }
-    }
-
-    // Reload the store and commit with file checksum
-    withSQLConf(SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> true.toString) {
-      tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-        assert(version == 2)
-        val store = provider.getStore(version)
-        assert(get(store, "1", 11) === Some(100))
-        assert(get(store, "2", 22) === Some(200))
-        assert(get(store, "3", 33) === Some(300))
-        assert(get(store, "4", 44) === Some(400))
-
-        put(store, "5", 55, 500)
-        version = store.commit()
-      }
-    }
-  }
-
-  test("checksum files are also cleaned up during maintenance") {
-    val storeId = StateStoreId(newDir(), 0L, 1)
-    val numBatches = 6
-    val minDeltas = 2
-    // Adding 1 to ensure snapshot is uploaded.
-    // Snapshot upload might happen at minDeltas or minDeltas + 1, depending on the provider
-    val maintFrequency = minDeltas + 1
-    var version = 0L
-
-    withSQLConf(SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.key -> minDeltas.toString,
-      SQLConf.MIN_BATCHES_TO_RETAIN.key -> "1",
-      // So that RocksDB will also generate changelog files
-      RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".changelogCheckpointing.enabled" ->
-        true.toString) {
-
-      tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-        (version + 1 to numBatches).foreach { i =>
-          version = putAndCommitStore(
-            provider, loadVersion = i - 1, doMaintenance = i % maintFrequency == 0)
-        }
-
-        // This is because, hdfs and rocksdb old files detection logic is different
-        provider match {
-          case _: HDFSBackedStateStoreProvider =>
-            // For HDFS State store, files left:
-            // 3.delta to 6.delta (+ checksum file)
-            // 3.snapshot (+ checksum file), 6.snapshot (+ checksum file)
-            verifyChecksumFiles(storeId.storeCheckpointLocation().toString,
-              expectedNumFiles = 12, expectedNumChecksumFiles = 6)
-          case _ =>
-            // For RocksDB State store, files left:
-            // 6.changelog (+ checksum file), 6.zip (+ checksum file)
-            verifyChecksumFiles(storeId.storeCheckpointLocation().toString,
-              expectedNumFiles = 4, expectedNumChecksumFiles = 2)
-        }
-      }
-
-      // turn off file checksum, and verify that the previously created checksum files
-      // will be deleted by maintenance
-      withSQLConf(SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> false.toString) {
-        tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-          (version + 1 to version + numBatches).foreach { i =>
-            version = putAndCommitStore(
-              provider, loadVersion = i - 1, doMaintenance = i % maintFrequency == 0)
-          }
-
-          // now verify no checksum files are left
-          // This is because, hdfs and rocksdb old files detection logic is different
-          provider match {
-            case _: HDFSBackedStateStoreProvider =>
-              // For HDFS State store, files left:
-              // 6.delta, 9.delta to 12.delta
-              // 9.snapshot, 12.snapshot
-              verifyChecksumFiles(storeId.storeCheckpointLocation().toString,
-                expectedNumFiles = 7, expectedNumChecksumFiles = 0)
-            case _ =>
-              // For RocksDB State store, files left:
-              // 12.changelog, 12.zip
-              verifyChecksumFiles(storeId.storeCheckpointLocation().toString,
-                expectedNumFiles = 2, expectedNumChecksumFiles = 0)
-          }
-        }
-      }
-    }
-  }
-
-  testWithAllCodec("overwrite state file without overwriting checksum file") { _ =>
-    val storeId = StateStoreId(newDir(), 0L, 1)
-    val numBatches = 3
-    val minDeltas = 2
-
-    withSQLConf(SQLConf.STATE_STORE_MIN_DELTAS_FOR_SNAPSHOT.key -> minDeltas.toString,
-      // So that RocksDB will also generate changelog files
-      RocksDBConf.ROCKSDB_SQL_CONF_NAME_PREFIX + ".changelogCheckpointing.enabled" ->
-        true.toString) {
-
-      // First run with file checksum enabled. It will generate state and checksum files.
-      // Turn off file checksum, and regenerate only the state files
-      Seq(true, false).foreach { fileChecksumEnabled =>
-        withSQLConf(
-          SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> fileChecksumEnabled.toString) {
-          tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-            (1 to numBatches).foreach { i =>
-              putAndCommitStore(
-                provider, loadVersion = i - 1, doMaintenance = false)
-            }
-
-            // This should only create snapshot and no delete
-            provider.doMaintenance()
-
-            // number of files should be the same.
-            // 3 delta/changelog files, 1 snapshot (with checksum files)
-            verifyChecksumFiles(storeId.storeCheckpointLocation().toString,
-              expectedNumFiles = 8, expectedNumChecksumFiles = 4)
-          }
-        }
-      }
-
-      withSQLConf(
-        SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> true.toString) {
-        // now try to load the store with checksum enabled.
-        // It will verify the overwritten state files with the checksum files.
-        (1 to numBatches).foreach { i =>
-          tryWithProviderResource(newStoreProviderWithClonedConf(storeId)) { provider =>
-            // load from DFS should be successful
-            val store = provider.getStore(i)
-            store.abort()
-          }
-        }
-      }
-    }
-  }
-
-  test("Load spark 4.0 golden checkpoint written without checksum") {
-    // We have Spark 4.0 golden files for each of these operations and store names.
-    // Tuple(operation name, store name, key schema, value schema)
-    val stores = Seq(
-      ("agg", StateStoreId.DEFAULT_STORE_NAME,
-        StructType(Seq(StructField("_1", IntegerType, nullable = false))),
-        StructType(Seq(StructField("count", LongType, nullable = false)))),
-      ("dedup", StateStoreId.DEFAULT_STORE_NAME,
-        StructType(Seq(StructField("_1", IntegerType, nullable = false))),
-        StructType(Seq(StructField("__dummy__", NullType)))),
-      ("join1", "left-keyToNumValues",
-        StructType(Seq(StructField("field0", IntegerType, nullable = false))),
-        StructType(Seq(StructField("value", LongType)))),
-      ("join1", "left-keyWithIndexToValue",
-        StructType(Seq(StructField("field0", IntegerType, nullable = false))),
-        StructType(Seq(StructField("value", LongType)))),
-      ("join1", "right-keyToNumValues",
-        StructType(Seq(StructField("field0", IntegerType, nullable = false))),
-        StructType(Seq(StructField("value", LongType)))),
-      ("join1", "right-keyWithIndexToValue",
-        StructType(Seq(StructField("field0", IntegerType, nullable = false))),
-        StructType(Seq(StructField("value", LongType))))
-    )
-
-    // now try to load the store with checksum enabled.
-    withSQLConf(SQLConf.STREAMING_CHECKPOINT_FILE_CHECKSUM_ENABLED.key -> true.toString) {
-      stores.foreach { case (opName, storeName, keySchema, valueSchema) =>
-        (1 to 4).foreach { version =>
-          tryWithProviderResource(newStoreProviderNoInit()) { provider =>
-            // load from golden checkpoint should be successful
-            val providerName = provider match {
-              case _: HDFSBackedStateStoreProvider => "hdfs"
-              case _: RocksDBStateStoreProvider => "rocksdb"
-              case _ => throw new IllegalArgumentException("Unknown ProviderClass")
-            }
-
-            val checkpointPath = this.getClass.getResource(
-              s"/structured-streaming/checkpoint-version-4.0.0/" +
-                s"$providerName/$opName/state"
-            ).getPath
-
-            val conf = new Configuration()
-            conf.set(StreamExecution.RUN_ID_KEY, UUID.randomUUID().toString)
-            provider.init(
-              StateStoreId(checkpointPath, 0, 0, storeName),
-              keySchema,
-              valueSchema,
-              NoPrefixKeyStateEncoderSpec(keySchema),
-              useColumnFamilies = false,
-              new StateStoreConf(cloneSQLConf()),
-              conf
-            )
-            val store = provider.getStore(version)
-            store.abort()
-          }
-        }
-      }
-    }
-  }
-
-  private def verifyChecksumFiles(
-      dir: String, expectedNumFiles: Int, expectedNumChecksumFiles: Int): Unit = {
-    val allFiles = new File(dir)
-      // filter out dirs and local hdfs files
-      .listFiles().filter(f => f.isFile && !f.getName.startsWith("."))
-      .map(f => new Path(f.toURI)).toSet
-    assert(allFiles.size == expectedNumFiles)
-
-    val checksumFiles = allFiles.filter(
-      ChecksumCheckpointFileManager.isChecksumFile).map(ChecksumFile)
-    assert(checksumFiles.size == expectedNumChecksumFiles)
-
-    // verify that no orphan checksum file i.e. the respective main file should be present
-    assert(checksumFiles.forall(c => allFiles.contains(c.mainFilePath)))
-  }
-
-  private def putAndCommitStore(
-      provider: ProviderClass, loadVersion: Long, doMaintenance: Boolean): Long = {
-    val store = provider.getStore(loadVersion)
-    put(store, loadVersion.toString, loadVersion.toInt, loadVersion.toInt * 100)
-    val newVersion = store.commit()
-
-    if (doMaintenance) {
-      provider.doMaintenance()
-    }
-
-    newVersion
   }
 
   test("StateStore.get") {
@@ -3041,7 +2473,7 @@ class StateStoreSuiteWithRowChecksum
   extends StateStoreSuite with EnableStateStoreRowChecksum {
   override protected def testQuietly(name: String)(f: => Unit): Unit = {
     // Use the implementation from StateStoreSuiteBase.
-    // There is another in SQLTestUtils. Doing this to avoid conflict error.
+    // There is another in QueryTest. Doing this to avoid conflict error.
     super[StateStoreSuite].testQuietly(name)(f)
   }
 }

@@ -19,10 +19,9 @@ import tempfile
 import time
 import unittest
 
-from pyspark import SparkConf, SparkContext, RDD
+from pyspark import RDD, SparkConf, SparkContext
 from pyspark.streaming import StreamingContext
 from pyspark.testing.sqlutils import search_jar
-
 
 # Must be same as the variable and condition defined in KinesisTestUtils.scala and modules.py
 kinesis_test_environ_var = "ENABLE_KINESIS_TESTS"

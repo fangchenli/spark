@@ -21,7 +21,6 @@ import pandas as pd
 
 from pyspark import pandas as ps
 from pyspark.testing.pandasutils import PandasOnSparkTestCase
-from pyspark.testing.sqlutils import SQLTestUtils
 
 
 class SeriesStatMixin:
@@ -320,6 +319,10 @@ class SeriesStatMixin:
         self.assert_eq(pser.rank(method="min"), psser.rank(method="min").sort_index())
         self.assert_eq(pser.rank(method="max"), psser.rank(method="max").sort_index())
         self.assert_eq(pser.rank(method="first"), psser.rank(method="first").sort_index())
+        self.assert_eq(
+            pser.rank(method="first", ascending=False),
+            psser.rank(method="first", ascending=False).sort_index(),
+        )
         self.assert_eq(pser.rank(method="dense"), psser.rank(method="dense").sort_index())
 
         non_numeric_pser = pd.Series(["a", "c", "b", "d"], name="x", index=[10, 11, 12, 13])
@@ -344,6 +347,46 @@ class SeriesStatMixin:
         msg = "method must be one of 'average', 'min', 'max', 'first', 'dense'"
         with self.assertRaisesRegex(ValueError, msg):
             psser.rank(method="nothing")
+
+        # A Series has no columns axis; pandas raises too.
+        for axis in [1, "columns"]:
+            with self.assertRaisesRegex(ValueError, "Series does not support columns axis."):
+                psser.rank(axis=axis)
+        with self.assertRaisesRegex(ValueError, "No axis named 2"):
+            psser.rank(axis=2)
+        self.assert_eq(pser.rank(axis="index"), psser.rank(axis="index").sort_index())
+
+        # pct=True
+        pser = pd.Series([1, 2, 2, 3], name="x")
+        psser = ps.from_pandas(pser)
+        self.assert_eq(pser.rank(pct=True), psser.rank(pct=True).sort_index())
+
+        # na_option
+        pser = pd.Series([1, float("nan"), 2, 3], name="x")
+        psser = ps.from_pandas(pser)
+        self.assert_eq(pser.rank(na_option="top"), psser.rank(na_option="top").sort_index())
+        self.assert_eq(pser.rank(na_option="bottom"), psser.rank(na_option="bottom").sort_index())
+        self.assert_eq(
+            pser.rank(pct=True, na_option="top"),
+            psser.rank(pct=True, na_option="top").sort_index(),
+        )
+        self.assert_eq(
+            pser.rank(na_option="top", ascending=False),
+            psser.rank(na_option="top", ascending=False).sort_index(),
+        )
+        self.assert_eq(
+            pser.rank(na_option="bottom", ascending=False),
+            psser.rank(na_option="bottom", ascending=False).sort_index(),
+        )
+
+        # axis=0 is accepted (no-op for Series)
+        pser = pd.Series([1, 2, 3, 1], name="x")
+        psser = ps.from_pandas(pser)
+        self.assert_eq(pser.rank(axis=0), psser.rank(axis=0).sort_index())
+
+        # invalid na_option
+        with self.assertRaisesRegex(ValueError, "na_option must be one of"):
+            psser.rank(na_option="bad")
 
         msg = "method must be one of 'average', 'min', 'max', 'first', 'dense'"
         with self.assertRaisesRegex(ValueError, msg):
@@ -382,9 +425,13 @@ class SeriesStatMixin:
         ):
             ps.Series([24.0, 21.0, 25.0, 33.0, 26.0]).quantile(q=1.1)
 
-        with self.assertRaisesRegex(TypeError, "Could not convert object \\(string\\) to numeric"):
+        with self.assertRaisesRegex(
+            TypeError, r"Could not convert (object|str) \(string\) to numeric"
+        ):
             ps.Series(["a", "b", "c"]).quantile()
-        with self.assertRaisesRegex(TypeError, "Could not convert object \\(string\\) to numeric"):
+        with self.assertRaisesRegex(
+            TypeError, r"Could not convert (object|str) \(string\) to numeric"
+        ):
             ps.Series(["a", "b", "c"]).quantile([0.25, 0.5, 0.75])
 
     def test_pct_change(self):
@@ -544,10 +591,12 @@ class SeriesStatMixin:
             ps.Series([]).prod(numeric_only=True)
         with self.assertRaisesRegex(TypeError, "Could not convert object \\(void\\) to numeric"):
             ps.Series([]).prod(min_count=1)
-        with self.assertRaisesRegex(TypeError, "Could not convert object \\(string\\) to numeric"):
+        with self.assertRaisesRegex(
+            TypeError, r"Could not convert (object|str) \(string\) to numeric"
+        ):
             ps.Series(["a", "b", "c"]).prod()
         with self.assertRaisesRegex(
-            TypeError, "Could not convert datetime64\\[ns\\] \\(timestamp.*\\) to numeric"
+            TypeError, r"Could not convert datetime64\[[nu]s\] \(timestamp.*\) to numeric"
         ):
             ps.Series([pd.Timestamp("2016-01-01") for _ in range(3)]).prod()
         with self.assertRaisesRegex(NotImplementedError, "Series does not support columns axis."):
@@ -624,9 +673,9 @@ class SeriesStatMixin:
             index=[0, 1, 2],
         )
         psdf = ps.from_pandas(pdf)
-        with self.assertRaisesRegex(TypeError, "unsupported dtype: object"):
+        with self.assertRaisesRegex(TypeError, "unsupported dtype: (object|str)"):
             psdf["s1"].cov(psdf["s2"])
-        with self.assertRaisesRegex(TypeError, "unsupported dtype: object"):
+        with self.assertRaisesRegex(TypeError, "unsupported dtype: (object|str)"):
             psdf["s2"].cov(psdf["s1"])
         with self.assertRaisesRegex(TypeError, "ddof must be integer"):
             psdf["s2"].cov(psdf["s2"], ddof="ddof")
@@ -648,6 +697,29 @@ class SeriesStatMixin:
             index=[0, 1, 2, 3],
         )
         self._test_cov(pdf)
+
+        # Extension Dtypes
+        pdf = pd.DataFrame(
+            {
+                "s1": pd.Series([0.90010907, None, 0.13484424, 0.62036035], dtype="Float64"),
+                "s2": pd.Series([0.12528585, 0.81131178, 0.26962463, 0.51111198], dtype="Float64"),
+            },
+            index=[0, 1, 2, 3],
+        )
+        self._test_cov(pdf)
+
+        pdf = pd.DataFrame(
+            {
+                "s1": pd.Series(["a", "b", "c"], dtype="string"),
+                "s2": pd.Series([0.12528585, 0.26962463, 0.51111198], dtype="Float64"),
+            },
+            index=[0, 1, 2],
+        )
+        psdf = ps.from_pandas(pdf)
+        with self.assertRaisesRegex(TypeError, "unsupported dtype: (object|str)"):
+            psdf["s1"].cov(psdf["s2"])
+        with self.assertRaisesRegex(TypeError, "unsupported dtype: (object|str)"):
+            psdf["s2"].cov(psdf["s1"])
 
     def _test_cov(self, pdf):
         psdf = ps.from_pandas(pdf)
@@ -680,26 +752,25 @@ class SeriesStatMixin:
         )
 
     def test_series_stat_fail(self):
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).mean()
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).skew()
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).kurtosis()
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).std()
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).var()
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).median()
-        with self.assertRaisesRegex(TypeError, "Could not convert object"):
+        with self.assertRaisesRegex(TypeError, "Could not convert (object|str)"):
             ps.Series(["a", "b", "c"]).sem()
 
 
 class SeriesStatTests(
     SeriesStatMixin,
     PandasOnSparkTestCase,
-    SQLTestUtils,
 ):
     pass
 

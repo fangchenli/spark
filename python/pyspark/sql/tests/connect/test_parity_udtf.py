@@ -17,24 +17,19 @@
 import os
 import unittest
 
-from pyspark.testing.connectutils import should_test_connect
+from pyspark.sql.functions import lit, udtf
 from pyspark.sql.tests.test_udtf import (
     BaseUDTFTestsMixin,
-    UDTFArrowTestsMixin,
     LegacyUDTFArrowTestsMixin,
+    UDTFArrowTestsMixin,
 )
-from pyspark.testing.connectutils import ReusedConnectTestCase
+from pyspark.testing.connectutils import ReusedConnectTestCase, should_test_connect
 
 if should_test_connect:
-    from pyspark import sql
-    from pyspark.sql.connect.udtf import UserDefinedTableFunction
-
-    sql.udtf.UserDefinedTableFunction = UserDefinedTableFunction
-    from pyspark.sql.connect.functions import lit, udtf
     from pyspark.errors.exceptions.connect import (
+        InvalidPlanInput,
         PickleException,
         PythonException,
-        InvalidPlanInput,
     )
 
 
@@ -58,7 +53,7 @@ class UDTFParityTests(BaseUDTFTestsMixin, ReusedConnectTestCase):
         @udtf(returnType="int")
         class TestUDTF:
             def eval(self, a: int):
-                yield a + 1,
+                yield (a + 1,)
 
         with self.assertRaisesRegex(InvalidPlanInput, "Invalid.*type"):
             TestUDTF(lit(1)).collect()
@@ -115,7 +110,7 @@ class LegacyArrowUDTFParityTests(LegacyUDTFArrowTestsMixin, UDTFParityTests):
         class TestUDTF:
             def eval(self):
                 df.collect()
-                yield 1,
+                yield (1,)
 
         with self.assertRaisesRegex(PythonException, "NO_ACTIVE_SESSION"):
             TestUDTF().collect()
@@ -149,7 +144,7 @@ class ArrowUDTFParityTests(UDTFArrowTestsMixin, UDTFParityTests):
         class TestUDTF:
             def eval(self):
                 df.collect()
-                yield 1,
+                yield (1,)
 
         with self.assertRaisesRegex(PythonException, "NO_ACTIVE_SESSION"):
             TestUDTF().collect()
